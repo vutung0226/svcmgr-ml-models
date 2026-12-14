@@ -1,0 +1,11 @@
+#!/bin/sh
+# BusyBox dpkg runs prerm on remove but not postrm, so the cleanup is here too.
+/usr/bin/logger -t "pkgmgr" "Terminating svc-insights"
+[ -x /flash/svc-insights/svc-insights.sh ] && /flash/svc-insights/svc-insights.sh stop
+if [ "$1" != "upgrade" ]; then
+    # keep findings.log for debugging; remove the code and the Redis hash
+    rm -f /flash/svc-insights/svc_detector.py /flash/svc-insights/svc_models.py /flash/svc-insights/svc_insights.py /flash/svc-insights/svc-insights.sh
+    rm -rf /flash/svc-insights/__pycache__
+    redis-cli del svc_insights > /dev/null 2>&1
+fi
+exit 0

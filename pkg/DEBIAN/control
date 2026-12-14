@@ -1,0 +1,14 @@
+Package: svc-insights
+Version: 0.7.0
+Section: base
+Installed-Size: 40
+Priority: optional
+Architecture: all
+Depends: aos-base (>= 7.X.X.1-10000)
+Target-AOS-platforms: OS6870
+Patch-Type: major
+Maintainer: Admin <admin@al-enterprise.com>
+Description: Service Manager telemetry detector (prototype)
+ Reads the svcCmm svc_ts_* records in the local Redis and writes the
+ svc_insights hash (open faults with actions, flapping, event-rate alerts,
+ models M1 profile, M2 seasonal, M4 rare switch pattern).

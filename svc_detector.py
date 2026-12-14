@@ -1,0 +1,837 @@
+#!/usr/bin/env python3
+"""Service Manager telemetry detector (prototype).
+
+Reads the svcCmm records in Redis (svc_ts_far_end / service / port / global / summary) and produces findings:
+  layer 1  rules        a record with a reason opens a fault finding, an up or cleared record closes it
+  layer 2  flap score   per root-cause object: score = score * 2^(-dt/H) + changes, raise >= RAISE, clear < CLEAR
+  layer 3  event rate   EWMA baseline (the only learned model) of 5 per-switch series from the summary
+  models   M1 per-object profile, M2 seasonal count baseline, M4 rare switch pattern (0.6.5, svc_models)
+
+Design: docs/svc_telemetry_ml_model.md. Stdlib only, Python 3.5+. The core (Detector.update) takes one
+sample's records and returns findings, so it can be plugged into a shared Insights engine later.
+
+usage:
+  svc_detector.py replay <dump.json> [--warmup N]       dump = {"far_end": [records], ..., "summary": [...]}
+  svc_detector.py live [--dut IP] [--samples N]          local redis-cli, or a lab DUT through svc-telemetry-tests
+  svc_detector.py dump --dut IP <out.json>               save all records of a DUT (for replay)
+  live --publish                                         also write the findings hash svc_insights (local redis-cli)
+
+Output key (v0.2): HASH svc_insights, bounded (at most MAX_FAULTS open faults + MAX_RECENT findings, ~50 KB):
+  status    {"ts", "health": ok|warning|critical, "samples", "period", "open-faults", "flapping", "rate-alerts",
+             "learning": true while the rate baseline warms up, "version"}
+  faults    [{"object", "kind", "reason", "action", "severity", "since", "service-ids"}], newest first
+  flapping  [{"object", "score", "reason"}]
+  rates     {"<series>": {"now", "normal", "alert"}}
+  recent    [finding, ...] newest first (the last MAX_RECENT findings)
+  baseline  {"<series>": {"mean", "n"}, "ts"}: reloaded at start so a detector restart does not lose what it learned
+"""
+import argparse
+import json, zlib
+import math
+import os
+import signal
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import svc_models  # noqa: E402
+
+KEYS = ("global", "far_end", "service", "port")
+ADVICE = {
+    "far-end-unreachable": "fix routing to the far end, or the far-end address (must be the peer loopback)",
+    "far-end-unreachable/spb": "check the ISIS-SPB adjacency and BVLAN / ECT on both sides",
+    "far-end-removed": "check the remote BEB and the network link to it",
+    "local-source-missing": "configure Loopback0 / check the tunnel VRF",
+    "port-oper-down": "check the link, cable, optic and the device on the other side",
+    "vrf-not-ready": "check the VRF config",
+    "no-sap": "add a SAP, or remove the unused service",
+    "no-sap-up": "check the SAP ports and the SAP admin state",
+    "no-bind:spb-admin-down": "enable ISIS-SPB",
+    "no-bind:no-spb-peer": "check the network port and ISIS on the peer",
+    "no-bind:no-remote-beb-isid": "create the service with this I-SID on the far BEB, or fix the I-SID",
+    "no-bind:auto-discover-off": "enable L2GRE auto-discovery, or add a static SDP",
+    "no-bind:no-far-end": "add a static SDP and bind (or one on a peer towards this switch)",
+    "no-bind:head-end-no-static-sdp": "add a static SDP, or change the VXLAN multicast mode",
+    "binds-down": "check the far ends of this service (their records give the cause)",
+    "license-suppressed": "check the license",
+    "vxlan-source-ip-missing": "configure Loopback0 (VXLAN tunnel source); all VXLAN services are affected",
+    "l2gre-source-ip-missing": "configure the L2GRE tunnel source loopback; all L2GRE services are affected",
+    "vxlan-vrf-not-ready": "check the VXLAN tunnel VRF; all VXLAN services are affected",
+    "l2gre-vrf-not-ready": "check the L2GRE tunnel VRF; all L2GRE services are affected",
+    "spb-admin-down": "enable ISIS-SPB; all SPB services are affected",
+    "flapping": "find the unstable part: far-end route / underlay, access link, or a config being changed",
+    "rate-high": "look at the open faults first; many objects at once point to a shared cause (uplink, core, a peer switch)",
+}
+GLOBAL_FLAGS = ("vxlan-source-ip-missing", "l2gre-source-ip-missing", "vxlan-vrf-not-ready", "l2gre-vrf-not-ready",
+                "spb-admin-down")
+SERIES = ("far-ends-down", "saps-down", "ports-down", "services-down", "flap-events")
+VERSION = "0.7.0"
+BULK_MIN = 5              # recent: 5+ findings of the same kind in one sample -> one grouped entry
+INSIGHTS_KEY = "svc_insights"
+MAX_FAULTS = 100          # Redis budget (round 8): svc_insights hash about 50 KB at most
+MAX_RECENT = 30
+SEV_RANK = {"info": 0, "warning": 1, "critical": 2}
+
+
+def obj_id(kind, r):
+    if kind == "far_end":
+        return "far-end %s%s" % (r.get("far-end"), (" bvlan %s" % r["bvlan"]) if "bvlan" in r else "")
+    if kind == "service":
+        return "service %s" % r.get("service-id")
+    if kind == "port":
+        return "port %s" % r.get("port")
+    return "global %s" % r.get("flag")
+
+
+class Flap(object):
+    """Flap score with exponential time decay and hysteresis (fixed method, not learned)."""
+    __slots__ = ("score", "ts", "alert")
+
+    def __init__(self):
+        self.score, self.ts, self.alert = 0.0, 0, False
+
+    def decay(self, ts, half_life):
+        if self.ts:
+            self.score *= math.pow(2.0, -float(ts - self.ts) / half_life)
+        self.ts = ts
+
+
+class Rate(object):
+    """Event-rate baseline: EWMA of the count per sample, Poisson-like limit (learned on each switch)."""
+    __slots__ = ("mean", "n", "above", "alert", "s_above", "s_alert")
+
+    def __init__(self):
+        self.mean, self.n, self.above, self.alert = 0.0, 0, 0, False
+        self.s_above, self.s_alert = 0, False       # M2 seasonal alert state
+
+
+class Detector(object):
+    def __init__(self, raise_at=4.0, clear_at=1.0, half_life_min=1800, alpha=0.05, k=2.5, min_excess=2.5,
+                 n_above=2, warmup=None, models=True, m2_n_above=3, m2_min_excess=6.0,
+                 m4=True, m4_k=10, m4_n=15, m4_q=0.995, m2_alerts=False, min_excess_frac=0.05):
+        self.raise_at, self.clear_at, self.half_life_min = raise_at, clear_at, half_life_min
+        self.alpha, self.k, self.min_excess, self.n_above, self.warmup = alpha, k, min_excess, n_above, warmup
+        # M2 has its own persistence and minimum excess (0.6.4, tuned on held-out customers: 2 samples / 2.5 gave
+        # ~2-3 false alarms a day; 3 samples / 6.0 gave ~0.4-0.6 with the same far-end / group finds)
+        self.m2_n_above, self.m2_min_excess = m2_n_above, m2_min_excess
+        # 0.7.0: M4 is the switch-level model; M2 keeps learning the normal count per hour of week (L3 uses it so an
+        # expected count, e.g. a maintenance window, is not a rate alert) but raises no "seasonal-high" by default
+        # (held-out pair test: M1 + M4 65/72 at 0.60/day; adding M2 alerts: 62/72, no gain). m2_alerts = yes turns them on.
+        self.m2_alerts = m2_alerts
+        # 0.7.0: L3 minimum excess relative to the size of the series: max(min_excess, min_excess_frac x total objects)
+        # (held-out grid: L3 gave most false alarms; a small lab keeps 2.5, a large network needs more)
+        self.min_excess_frac = min_excess_frac
+        self.last_tot = {}
+        self.faults = {}          # object id -> {"reason", "kind", "service-ids", "since", "opened"}
+        self.flaps = {}           # object id -> Flap
+        self.rates = dict((s, Rate()) for s in SERIES)
+        self.period = None
+        self.last_ts = 0
+        self.samples = 0
+        self.last_x = {}          # series -> last value
+        self.recent = []          # newest last, at most MAX_RECENT
+        self.models = models      # Model v2: M1 per-object profiles, M2 seasonal baseline
+        self.learn_start = 0      # first sample learned by the models (hour-of-week occupancy needs full weeks)
+        self.profiles = svc_models.Profiles()
+        self.seasonal = svc_models.Seasonal(k=k)
+        self.replaying = False    # True while rebuilding state from history at start: no learning, no rate alerts
+        # M4 (0.6.5): rare switch pattern, the M1 partner of the held-out pair test (M1 + rare-template: 65/72 cases
+        # at 0.55 false alarms a day; M1 + M2: 64/72 at 2.84)
+        self.m4_on, self.m4_k, self.m4_n, self.m4_q = m4, m4_k, m4_n, m4_q
+        self.rare = svc_models.RarePattern(k=m4_k, n=m4_n, q=m4_q)
+        self.changes10 = []       # (far-end changes, port / service changes) of the last 10 samples
+
+    # ---------------------------------------------------------------------------------------------------
+    def half_life(self):
+        return max(self.half_life_min, 3 * (self.period or 600))
+
+    def warmup_samples(self):
+        return self.warmup if self.warmup is not None else int(86400 / (self.period or 600))
+
+    def update(self, ts, recs, summary):
+        """One sample: recs = [(kind, record)] with this ts, summary = the summary record (or None)."""
+        out = []
+        if self.last_ts:
+            gap = ts - self.last_ts
+            if gap > 0:
+                self.period = gap if self.period is None else self.period + 0.1 * (gap - self.period)
+        self.last_ts = ts
+        self.samples += 1
+        if self.models and not self.replaying and not self.learn_start:
+            self.learn_start = ts
+        flap_events = 0
+        ch_fe = ch_po = 0
+        hl = self.half_life()
+        recs = self._expand_global(recs)
+        for kind, r in recs:
+            oid = obj_id(kind, r)
+            # layer 1: rules
+            if r.get("cleared") or "reason" not in r:
+                f = self.faults.pop(oid, None)
+                if f:
+                    if self.models and not self.replaying:
+                        self.profiles.get(oid, create=True).add_episode(f["since"] or f["opened"],
+                                                                        ts - (f["since"] or f["opened"]), ts)
+                    if f.get("abn"):
+                        out.append(self._f(ts, "abnormal-closed", oid, f["reason"], "fault closed",
+                                           old_status="abnormal", new_status="normal"))
+                    out.append(self._f(ts, "fault-closed", oid, f["reason"],
+                                       "object removed (cleared)" if r.get("cleared") else "recovered",
+                                       ids=r.get("service-ids") or f.get("service-ids"),
+                                       old_status="down: " + f["reason"],
+                                       new_status="removed" if r.get("cleared") else "up"))
+            else:
+                f = self.faults.get(oid)
+                if not f or f["reason"] != r["reason"]:
+                    key = r["reason"] + ("/spb" if kind == "far_end" and "bvlan" in r and r["reason"] == "far-end-unreachable" else "")
+                    adv = ADVICE.get(key) or ADVICE.get(r["reason"], "see the reason")
+                    sev = "warning" if (kind in ("far_end", "global") or r.get("service-ids")) else "info"
+                    old = ("down: " + f["reason"]) if f else "up"
+                    self.faults[oid] = {"reason": r["reason"], "kind": kind, "service-ids": r.get("service-ids"),
+                                        "since": r.get("last-change", ts), "opened": ts, "action": adv, "severity": sev}
+                    out.append(self._f(ts, "fault", oid, r["reason"], adv, sev=sev, ids=r.get("service-ids"),
+                                       since=r.get("last-change"), old_status=old, new_status="down: " + r["reason"]))
+                elif r.get("service-ids"):
+                    f["service-ids"] = r["service-ids"]
+            # layer 2: flap score
+            ch = int(r.get("changes", 0) or 0)
+            if ch:
+                flap_events += ch
+                if kind == "far_end":
+                    ch_fe += ch
+                else:
+                    ch_po += ch
+                fl = self.flaps.setdefault(oid, Flap())
+                fl.decay(ts, hl)
+                fl.score += ch
+                if not fl.alert and fl.score >= self.raise_at:
+                    fl.alert = True
+                    out.append(self._f(ts, "flapping", oid, r.get("reason"), ADVICE["flapping"],
+                                       sev="warning", ids=r.get("service-ids"), score=round(fl.score, 2),
+                                       changes=ch, down_seconds=r.get("down-seconds"),
+                                       old_status="stable", new_status="flapping"))
+        if self.models and not self.replaying:
+            out += self._score_faults(ts)
+        for oid in list(self.flaps):
+            fl = self.flaps[oid]
+            if fl.ts != ts:
+                fl.decay(ts, hl)
+            if fl.alert and fl.score < self.clear_at:
+                fl.alert = False
+                out.append(self._f(ts, "flapping-closed", oid, None, "stable again", score=round(fl.score, 2),
+                                   old_status="flapping", new_status="stable"))
+            if not fl.alert and fl.score < 0.1:
+                del self.flaps[oid]
+        # layer 3: event-rate baseline on the summary
+        if summary is not None:
+            x = self._series(summary, flap_events)
+            self.last_tot = self._totals(summary)
+            self.last_x = x
+            if not self.replaying:      # history at start rebuilds faults / flaps only: it may hold old test churn
+                for s in SERIES:
+                    exp = self.seasonal.expect(ts, s) if self.models else None
+                    out += self._rate(ts, s, x[s], exp)
+                    if self.models:
+                        out += self._seasonal(ts, s, x[s], exp)
+                if self.models and self.m4_on:
+                    out += self._rare(ts, x, ch_fe, ch_po)
+        if not self.replaying:
+            self.recent = (self.recent + compact(out))[-MAX_RECENT:]
+        return out
+
+    def _expand_global(self, recs):
+        """svc_ts_global holds the true flags of the switch (value 1); a cleared record ends all of them.
+        Turn it into one pseudo record per flag (open) and an up record for each open flag that is gone."""
+        out, glob = [], None
+        for kind, r in recs:
+            if kind == "global":
+                glob = r
+            else:
+                out.append((kind, r))
+        if glob is None:
+            return out
+        now = set() if glob.get("cleared") else set(f for f in GLOBAL_FLAGS if glob.get(f))
+        for f in sorted(now):
+            out.insert(0, ("global", {"ts": glob["ts"], "flag": f, "reason": f}))
+        for oid in [o for o, f in self.faults.items() if f["kind"] == "global"]:
+            flag = oid.split(" ", 1)[1]
+            if flag not in now:
+                out.insert(0, ("global", {"ts": glob["ts"], "flag": flag}))
+        return out
+
+    def _series(self, s, flap_events):
+        def down(v):
+            return v[1] if isinstance(v, list) and len(v) > 1 else 0
+        return {"far-ends-down": down(s.get("far-ends")), "saps-down": down(s.get("saps")),
+                "ports-down": s.get("ports-down", 0),
+                "services-down": sum(down(v) for v in (s.get("services") or {}).values()),
+                "flap-events": flap_events}
+
+    @staticmethod
+    def _totals(s):
+        def tot(v):
+            return v[0] if isinstance(v, list) and v else 0
+        return {"far-ends-down": tot(s.get("far-ends")), "saps-down": tot(s.get("saps")),
+                "services-down": sum(tot(v) for v in (s.get("services") or {}).values())}
+
+    def _score_faults(self, ts):
+        """M1: score every open fault against the profile of its object; raise / clear 'abnormal', flag chronic."""
+        out = []
+        for oid, f in self.faults.items():
+            start = f["since"] or f["opened"]
+            pr = self.profiles.get(oid) or svc_models.Profile()
+            weeks = int((ts - self.learn_start) // 604800) if self.learn_start else 0
+            f["score"], f["why"] = pr.score(max(0, ts - start), start, f["reason"], f["kind"], weeks=weeks)
+            if not f.get("abn") and f["score"] >= svc_models.ABNORMAL_AT:
+                f["abn"] = True
+                out.append(self._f(ts, "abnormal", oid, f["reason"], f["action"], sev="warning", ids=f.get("service-ids"),
+                                   score=f["score"], why=f["why"], old_status="down (expected)", new_status="abnormal"))
+            elif f.get("abn") and f["score"] < svc_models.NORMAL_AT:
+                f["abn"] = False
+                out.append(self._f(ts, "abnormal-closed", oid, f["reason"], "back to normal for this object",
+                                   score=f["score"], old_status="abnormal", new_status="down (expected)"))
+            if not f.get("chronic") and ts - start >= svc_models.CHRONIC_DAYS * 86400:
+                f["chronic"] = True
+                out.append(self._f(ts, "chronic", oid, f["reason"], "open for %d days or more: fix it or remove the object"
+                                   % svc_models.CHRONIC_DAYS, sev="warning", ids=f.get("service-ids"),
+                                   old_status="down", new_status="chronic"))
+        return out
+
+    def _seasonal(self, ts, name, x, exp):
+        """M2: compare the count with the expected count of this hour of the week (or day)."""
+        r = self.rates[name]
+        out = []
+        if exp is not None:
+            mean, lim, src = exp
+            anom = x >= lim - 1e-6 and (x - mean) >= self.m2_min_excess - 1e-6
+            if anom and not self.m2_alerts:
+                return out           # not learned (as before), no alert
+            if anom:
+                r.s_above += 1
+                if not r.s_alert and r.s_above >= self.m2_n_above:
+                    r.s_alert = True
+                    out.append(self._f(ts, "seasonal-high", "switch", name,
+                                       "%s above what is normal at this time (%s): %s" % (name, src, ADVICE["rate-high"]),
+                                       sev="warning", now=x, expected=round(mean, 2), limit=round(lim, 2), source=src,
+                                       old_status="normal", new_status="high"))
+            else:
+                r.s_above = 0
+                if r.s_alert and x <= mean + math.sqrt(max(mean, 1.0)):
+                    r.s_alert = False
+                    out.append(self._f(ts, "seasonal-normal", "switch", name, "back to what is normal at this time",
+                                       now=x, expected=round(mean, 2), old_status="high", new_status="normal"))
+            if anom:
+                return out           # an anomalous sample is not learned
+        self.seasonal.learn(ts, name, x)
+        return out
+
+    def _rare(self, ts, x, ch_fe, ch_po):
+        """M4: is this mix of switch-level counts one this switch has (rarely or never) shown?"""
+        self.changes10 = (self.changes10 + [(ch_fe, ch_po)])[-10:]
+        v = [x["far-ends-down"], x["ports-down"], x["services-down"], x["saps-down"],
+             sum(a for a, _b in self.changes10), sum(b for _a, b in self.changes10)]
+        ev = self.rare.step(v, self.period)
+        if ev == "raise":
+            return [self._f(ts, "rare-pattern", "switch", "rare-pattern",
+                            "a mix of down objects / changes not seen on this switch: %s" % ADVICE["rate-high"],
+                            sev="warning", why=self.rare.why(v), score=round(self.rare.last_score, 2),
+                            old_status="usual", new_status="rare")]
+        if ev == "clear":
+            return [self._f(ts, "rare-pattern-normal", "switch", "rare-pattern", "back to a usual pattern",
+                            old_status="rare", new_status="usual")]
+        return []
+
+    def mark_normal(self, oid, normal=True):
+        """User feedback: this object being down is normal here (fault is still listed, never abnormal)."""
+        self.profiles.get(oid, create=True).normal = bool(normal)
+
+    def models_state(self):
+        return {"profiles": self.profiles.dump(), "seasonal": self.seasonal.dump(), "start": self.learn_start,
+                "rare": self.rare.dump()}
+
+    def load_models(self, st):
+        if isinstance(st, dict):
+            self.profiles.load(st.get("profiles"))
+            self.seasonal.load(st.get("seasonal"))
+            if st.get("rare"):
+                self.rare.load(st["rare"])
+            if st.get("start"):
+                self.learn_start = int(st["start"])
+
+    def _rate(self, ts, name, x, exp=None):
+        r = self.rates[name]
+        lim = r.mean + self.k * math.sqrt(max(r.mean, 1.0))
+        out = []
+        ready = r.n >= self.warmup_samples()
+        need = max(self.min_excess, self.min_excess_frac * self.last_tot.get(name, 0))
+        raw = ready and x >= lim - 1e-6 and (x - r.mean) >= need - 1e-6
+        # M2: a count the seasonal baseline expects at this time is not an alert (e.g. a weekly maintenance window)
+        anomalous = raw and not (exp is not None and x < exp[1] - 1e-6)
+        if anomalous:
+            r.above += 1
+            if not r.alert and r.above >= self.n_above:
+                r.alert = True
+                out.append(self._f(ts, "rate-high", "switch", name, "%s above normal for this switch: %s" % (name, ADVICE["rate-high"]),
+                                   sev="warning", now=x, normal=round(r.mean, 2), limit=round(lim, 2),
+                                   old_status="normal", new_status="high"))
+        else:
+            r.above = 0
+            if r.alert and x <= r.mean + math.sqrt(max(r.mean, 1.0)):
+                r.alert = False
+                out.append(self._f(ts, "rate-normal", "switch", name, "back to normal", now=x,
+                                   normal=round(r.mean, 2), old_status="high", new_status="normal"))
+        if not raw:                          # an anomalous sample is not learned
+            # guarded learning: a sample between the normal band (mean + sqrt) and the alert limit is learned 10x
+            # slower, so an event just under the limit does not lift the baseline (9 Dec run: 3 of 4 far ends down
+            # for 6 min raised the far-ends-down mean from 1.0 to 1.76)
+            soft = r.mean + math.sqrt(max(r.mean, 1.0))
+            a = self.alpha if (r.n < self.warmup_samples() or x <= soft) else self.alpha / 10
+            r.mean = x if r.n == 0 else r.mean + a * (x - r.mean)
+            r.n += 1
+        return out
+
+    @staticmethod
+    def _f(ts, kind, obj, reason, advice, sev="info", ids=None, **kw):
+        f = {"ts": ts, "finding": kind, "object": obj, "severity": sev}
+        if reason:
+            f["reason"] = reason
+        f["advice"] = advice
+        if ids:
+            f["service-ids"] = ids
+        f.update(dict((k.replace("_", "-"), v) for k, v in kw.items() if v is not None))
+        return f
+
+    def status(self):
+        return {"samples": self.samples, "period": round(self.period or 0, 1), "open-faults": len(self.faults),
+                "flap-objects": len(self.flaps), "flapping": sorted(o for o, f in self.flaps.items() if f.alert),
+                "rates": dict((s, {"mean": round(r.mean, 3), "n": r.n, "alert": r.alert})
+                              for s, r in self.rates.items()),
+                "state-bytes-est": 16 * len(self.flaps) + 16 * len(SERIES) + 64 * len(self.faults) + 150 * len(self.profiles.p),
+                "profiles": len(self.profiles.p),
+                "config": self.config()}
+
+    def config(self):
+        return {"raise_at": self.raise_at, "clear_at": self.clear_at, "half_life_min": self.half_life_min,
+                "alpha": self.alpha, "k": self.k, "min_excess": self.min_excess, "n_above": self.n_above,
+                "m2_n_above": self.m2_n_above, "m2_min_excess": self.m2_min_excess,
+                "min_excess_frac": self.min_excess_frac, "m4": self.m4_on, "m4_k": self.m4_k, "m4_n": self.m4_n, "m4_q": self.m4_q, "m2_alerts": self.m2_alerts,
+                "warmup": self.warmup if self.warmup is not None else "auto (1 day, %d samples)" % self.warmup_samples()}
+
+
+    # ---------------------------------------------------------------------------------------------- v0.2 output
+    def health(self):
+        """critical: a switch-level fault (global flag) or a rate alert (many objects at once);
+        warning: a far-end fault, a fault with services behind it, or a flapping object; else ok."""
+        if any(f["kind"] == "global" for f in self.faults.values()) or any(r.alert for r in self.rates.values()):
+            return "critical"
+        if any(f["severity"] == "warning" or f.get("abn") for f in self.faults.values()) \
+                or any(f.alert for f in self.flaps.values()) or any(r.s_alert for r in self.rates.values()) \
+                or self.rare.alert:
+            return "warning"
+        return "ok"
+
+    def snapshot(self):
+        """Fields of the svc_insights hash (values are JSON text), bounded size."""
+        faults = sorted(self.faults.items(), key=lambda kv: (-SEV_RANK.get(kv[1]["severity"], 0), -kv[1]["opened"]))
+        fl = [{"object": o, "kind": f["kind"], "reason": f["reason"], "action": f["action"], "severity": f["severity"],
+               "since": f["since"], "service-ids": (f.get("service-ids") or [])[:20]} for o, f in faults[:MAX_FAULTS]]
+        for i, (d, (o, f)) in enumerate(zip(fl, faults)):
+            if "score" in f:
+                d["score"] = f["score"]
+                if f.get("abn") or i < 10:          # the explanation only where it is read (size bound)
+                    d["why"] = f["why"]
+                d["abnormal"] = bool(f.get("abn"))
+                if f.get("chronic"):
+                    d["chronic"] = True
+        flapping = sorted(({"object": o, "score": round(f.score, 2)} for o, f in self.flaps.items() if f.alert),
+                          key=lambda d: -d["score"])[:MAX_FAULTS]
+        learning = any(r.n < self.warmup_samples() for r in self.rates.values())
+        st = {"ts": self.last_ts, "health": self.health(), "samples": self.samples, "period": round(self.period or 0, 1),
+              "open-faults": len(self.faults), "faults-shown": len(fl), "flapping": len(flapping),
+              "rate-alerts": sorted(n for n, r in self.rates.items() if r.alert), "learning": learning,
+              "abnormal": sum(1 for f in self.faults.values() if f.get("abn")),
+              "seasonal-alerts": sorted(n for n, r in self.rates.items() if r.s_alert),
+              "profiles": len(self.profiles.p),
+              "rare-pattern": {"phase": self.rare.phase(), "alert": self.rare.alert, "templates": len(self.rare.seen)},
+              "version": VERSION}
+        rates = dict((n, {"now": self.last_x.get(n, 0), "normal": round(r.mean, 2), "alert": r.alert})
+                     for n, r in self.rates.items())
+        base = dict((n, {"mean": r.mean, "n": r.n}) for n, r in self.rates.items())
+        base["ts"] = self.last_ts
+        return {"status": st, "faults": fl, "flapping": flapping, "rates": rates,
+                "recent": [dict(f, **{"service-ids": f["service-ids"][:20]}) if f.get("service-ids") else f
+                           for f in reversed(self.recent)], "baseline": base}
+
+    def load_baseline(self, base, now, max_age=86400):
+        """Reuse a saved baseline (from svc_insights) if it is not older than max_age."""
+        if not base or now - int(base.get("ts", 0)) > max_age:
+            return False
+        for n, r in self.rates.items():
+            b = base.get(n)
+            if isinstance(b, dict):
+                r.mean, r.n = float(b.get("mean", 0)), int(b.get("n", 0))
+        return True
+
+
+def compact(findings, bulk=BULK_MIN):
+    """Group BULK_MIN+ findings of one sample with the same finding / reason / object kind into one entry
+    (e.g. 300 services no-sap closed), so a bulk change does not push everything else out of recent."""
+    groups, order = {}, []
+    for f in findings:
+        key = (f["finding"], f.get("reason"), f["object"].split(" ")[0])
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(f)
+    out = []
+    for key in order:
+        g = groups[key]
+        if len(g) < bulk:
+            out += g
+            continue
+        kind = key[2] + ("s" if not key[2].endswith("s") else "")
+        e = {"ts": g[0]["ts"], "finding": key[0], "object": "%d %s" % (len(g), kind), "severity": g[0]["severity"],
+             "count": len(g), "objects": [x["object"] for x in g[:5]]}
+        if key[1]:
+            e["reason"] = key[1]
+        e["advice"] = g[0].get("advice")
+        out.append(e)
+    return out
+
+
+# ------------------------------------------------------------------------------------------------- config file
+# key = value lines, '#' comments. Unknown keys and bad values are reported and ignored (defaults kept).
+CONFIG_KEYS = {             # key: (type, min, max)
+    "raise_at": (float, 0.5, 100.0),       # flap score to raise "flapping"
+    "clear_at": (float, 0.0, 50.0),        # flap score to clear it (must be < raise_at)
+    "half_life_min": (int, 60, 86400),     # flap score half-life floor, seconds
+    "alpha": (float, 0.001, 0.5),          # EWMA learning rate of the event-rate baseline
+    "k": (float, 1.0, 10.0),               # rate alert: x > mean + k * sqrt(mean) ...
+    "min_excess": (float, 0.5, 100.0),     # ... and x - mean >= min_excess
+    "n_above": (int, 1, 10),               # samples in a row above the limit before rate-high
+    "min_excess_frac": (float, 0.0, 1.0),  # ... and x - mean >= this share of all objects of the series (0.7.0)
+    "warmup": (int, 0, 100000),            # samples before rate alerts (default: one day of samples)
+    "m2_n_above": (int, 1, 30),            # M2 seasonal: samples in a row above the expected count
+    "m2_min_excess": (float, 0.5, 100.0),  # M2 seasonal: minimum x - expected before seasonal-high
+    "m4_k": (int, 1, 60),                  # M4 rare pattern: rare samples among the last m4_n ...
+    "m4_n": (int, 1, 60),                  # ... window (samples)
+    "m4_q": (float, 0.9, 0.9999),          # M4: threshold = this quantile of the scores while learning
+}
+# use-case switches (Insights: enable per use case, advise or act mode, alerts as syslog)
+CONFIG_CHOICES = {
+    "enable": ("yes", "no"),               # no: the detector does not run
+    "mode": ("advise",),                   # act is not used for Service Manager (no automatic action)
+    "syslog": ("yes", "no"),               # one syslog line per raised / cleared finding
+    "m4": ("yes", "no"),                   # M4 rare switch pattern on / off
+    "m2_alerts": ("yes", "no"),            # M2 "seasonal-high" alerts (default no since 0.7.0; M2 still learns for L3)
+}
+OPTION_DEFAULTS = {"enable": "yes", "mode": "advise", "syslog": "yes"}
+
+
+def split_options(kw):
+    """load_config result -> (Detector kwargs, use-case options with defaults)."""
+    det = dict((k, v) for k, v in kw.items() if k not in CONFIG_CHOICES)
+    opt = dict(OPTION_DEFAULTS)
+    opt.update(dict((k, v) for k, v in kw.items() if k in CONFIG_CHOICES))
+    for sw in ("m4", "m2_alerts"):          # model switches: go to the Detector as a bool
+        if sw in opt:
+            det[sw] = opt.pop(sw) == "yes"
+    return det, opt
+
+
+def load_config(path):
+    """Return (kwargs for Detector, list of warnings)."""
+    kw, warn = {}, []
+    try:
+        lines = open(path).read().splitlines()
+    except (IOError, OSError) as e:
+        return kw, ["config %s not read: %s" % (path, e)]
+    for i, line in enumerate(lines, 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if "=" not in line:
+            warn.append("config line %d ignored: no '='" % i)
+            continue
+        key, val = [x.strip() for x in line.split("=", 1)]
+        if key in CONFIG_CHOICES:
+            if val not in CONFIG_CHOICES[key]:
+                warn.append("config line %d ignored: %s=%s not one of %s" % (i, key, val, "/".join(CONFIG_CHOICES[key])))
+            else:
+                kw[key] = val
+            continue
+        if key not in CONFIG_KEYS:
+            warn.append("config line %d ignored: unknown key %s" % (i, key))
+            continue
+        typ, lo, hi = CONFIG_KEYS[key]
+        try:
+            v = typ(val)
+        except ValueError:
+            warn.append("config line %d ignored: %s=%s is not a %s" % (i, key, val, typ.__name__))
+            continue
+        if not lo <= v <= hi:
+            warn.append("config line %d ignored: %s=%s outside %s..%s" % (i, key, val, lo, hi))
+            continue
+        kw[key] = v
+    if kw.get("clear_at", 1.0) >= kw.get("raise_at", 4.0):
+        warn.append("config ignored: clear_at must be below raise_at")
+        kw.pop("clear_at", None)
+        kw.pop("raise_at", None)
+    return kw, warn
+
+
+# ------------------------------------------------------------------------------------------------- syslog / state
+SYSLOG_LEVEL = {"critical": "crit", "warning": "warning", "info": "info"}
+SYSLOG_KINDS = ("fault", "fault-closed", "flapping", "flapping-closed", "rate-high", "rate-normal",
+                "abnormal", "abnormal-closed", "chronic", "seasonal-high", "seasonal-normal",
+                "rare-pattern", "rare-pattern-normal")
+
+
+def syslog_line(f):
+    """One readable line per finding: object, old -> new status, reason, advice."""
+    ids = f.get("service-ids")
+    svc = " services %s%s" % (",".join(str(i) for i in ids[:10]), "..." if len(ids) > 10 else "") if ids else ""
+    st = " %s -> %s" % (f["old-status"], f["new-status"]) if "old-status" in f else ""
+    return "%s %s%s%s: %s" % (f["finding"], f["object"], st, svc, f.get("advice", ""))
+
+
+def send_syslog(f, run=subprocess.call):
+    if f["finding"] not in SYSLOG_KINDS:
+        return False
+    lvl = SYSLOG_LEVEL.get(f.get("severity"), "info")
+    try:
+        run(["logger", "-t", "svc-insights", "-p", "user." + lvl, syslog_line(f)])
+    except OSError:
+        return False
+    return True
+
+
+SYSLOG_MAX = 20             # lines per sample; bulk changes are grouped like recent ("300 services no-sap")
+
+
+def syslog_findings(findings, run=subprocess.call):
+    sent = 0
+    for f in compact([f for f in findings if f["finding"] in SYSLOG_KINDS]):
+        if sent >= SYSLOG_MAX:
+            break
+        sent += send_syslog(f, run=run)
+    return sent
+
+
+def save_state(det, path):
+    """Learned state on flash (Redis has no persistence): compact JSON + zlib, written atomically."""
+    tmp = path + ".tmp"
+    st = det.snapshot()["baseline"]
+    st["models"] = det.models_state()           # profiles + seasonal tables: flash only, not in the Redis hash
+    with open(tmp, "wb") as fh:
+        fh.write(zlib.compress(json.dumps(st, separators=(",", ":")).encode(), 6))
+    os.rename(tmp, path)
+
+
+def load_state(path):
+    """JSON + zlib (0.6.3+) or plain JSON (0.6.2 and older)."""
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except (IOError, OSError):
+        return None
+    try:
+        raw = zlib.decompress(raw)
+    except zlib.error:
+        pass
+    try:
+        return json.loads(raw.decode())
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+class Log(object):
+    """stdout, or a file rotated at max_bytes (one .1 backup) so /flash never fills."""
+    def __init__(self, path=None, max_bytes=1 << 20):
+        self.path, self.max = path, max_bytes
+
+    def __call__(self, line):
+        if not self.path:
+            print(line, flush=True)
+            return
+        try:
+            if os.path.getsize(self.path) > self.max:
+                os.rename(self.path, self.path + ".1")
+        except OSError:
+            pass
+        with open(self.path, "a") as f:
+            f.write(line + "\n")
+
+
+def publish(snap, run=subprocess.check_output):
+    """HSET svc_insights <field> <json> ... in one redis-cli call (arguments, no shell quoting)."""
+    args = ["redis-cli", "hset", INSIGHTS_KEY]
+    for k in sorted(snap):
+        args += [k, json.dumps(snap[k], separators=(",", ":"))]
+    run(args)
+    return sum(len(a) for a in args[3:])
+
+
+def read_insights(run=subprocess.check_output):
+    out = run(["redis-cli", "--raw", "hgetall", INSIGHTS_KEY]).decode().splitlines()
+    return dict((out[i], json.loads(out[i + 1])) for i in range(0, len(out) - 1, 2))
+
+
+# ------------------------------------------------------------------------------------------------------------
+def group_samples(data, since=0):
+    """dump dict -> [(ts, [(kind, rec)], summary)] in ts order."""
+    by = {}
+    for kind in KEYS:
+        for r in data.get(kind, []):
+            if r.get("ts", 0) > since:
+                by.setdefault(r["ts"], [[], None])[0].append((kind, r))
+    for r in data.get("summary", []):
+        if r.get("ts", 0) > since:
+            by.setdefault(r["ts"], [[], None])[1] = r
+    return [(ts, v[0], v[1]) for ts, v in sorted(by.items())]
+
+
+def run_samples(det, samples, emit):
+    t0 = time.process_time()
+    for ts, recs, summ in samples:
+        for f in det.update(ts, recs, summ):
+            emit(f)
+    return time.process_time() - t0
+
+
+class LocalRedis(object):
+    def fetch(self, key, since):
+        out = subprocess.check_output(["redis-cli", "--raw", "zrangebyscore", key, "(%d" % since, "+inf"])
+        return [json.loads(l) for l in out.decode().splitlines() if l.startswith("{")]
+
+    def now(self):
+        return int(time.time())
+
+
+class DutRedis(object):
+    def __init__(self, ip):
+        tests = os.environ.get("SVC_TESTS", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                         "..", "..", "svc-telemetry-tests"))
+        sys.path.insert(0, os.path.join(tests, "lib"))
+        from dutlib import Dut
+        self.d = Dut(ip)
+
+    def fetch(self, key, since):
+        return self.d.records(key, since + 1)
+
+    def now(self):
+        return self.d.now()
+
+
+def fetch_all(src, since):
+    return dict((k, src.fetch("svc_ts_" + k, since)) for k in KEYS + ("summary",))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("replay")
+    p.add_argument("dump")
+    p.add_argument("--warmup", type=int)
+    p = sub.add_parser("live")
+    p.add_argument("--dut")
+    p.add_argument("--samples", type=int, default=0)
+    p.add_argument("--warmup", type=int)
+    p.add_argument("--publish", action="store_true", help="write the svc_insights hash (local redis-cli only)")
+    p.add_argument("--log", help="write findings and STATUS lines to this file (rotated at 1 MB) instead of stdout")
+    p.add_argument("--config", help="key = value file with thresholds (see CONFIG_KEYS); --warmup overrides")
+    p.add_argument("--state", help="learned state file on flash (saved hourly and at stop, loaded at start)")
+    p = sub.add_parser("dump")
+    p.add_argument("--dut", required=True)
+    p.add_argument("out")
+    a = ap.parse_args()
+    out = Log(getattr(a, "log", None))
+    emit = lambda f: out(json.dumps(f))
+    if a.cmd == "replay":
+        det = Detector(warmup=a.warmup)
+        samples = group_samples(json.load(open(a.dump)))
+        cpu = run_samples(det, samples, emit)
+        st = det.status()
+        st["cpu-ms-total"] = round(cpu * 1000, 1)
+        st["cpu-ms-per-sample"] = round(cpu * 1000 / max(len(samples), 1), 3)
+        print("STATUS " + json.dumps(st))
+    elif a.cmd == "dump":
+        json.dump(fetch_all(DutRedis(a.dut), 0), open(a.out, "w"))
+    elif a.cmd == "live":
+        src = DutRedis(a.dut) if a.dut else LocalRedis()
+        kw = {}
+        if a.config:
+            kw, warn = load_config(a.config)
+            for w in warn:
+                out("STATUS " + w)
+        kw, opt = split_options(kw)
+        if opt["enable"] != "yes":
+            out("STATUS disabled in the config (enable = no): not running")
+            return
+        if a.warmup is not None:
+            kw["warmup"] = a.warmup
+        det = Detector(**kw)
+        out("STATUS start v%s config %s options %s" % (VERSION, json.dumps(det.config(), sort_keys=True),
+                                                       json.dumps(opt, sort_keys=True)))
+        use_syslog = a.publish and opt["syslog"] == "yes"
+        if a.state:
+            def _stop(signum, frame):
+                try:
+                    save_state(det, a.state)
+                finally:
+                    sys.exit(0)
+            signal.signal(signal.SIGTERM, _stop)
+        if a.publish and a.dut:
+            ap.error("--publish needs local redis-cli (run on the switch)")
+        loaded = False
+        if a.publish:
+            try:
+                loaded = det.load_baseline(read_insights().get("baseline"), src.now())
+                if loaded:
+                    out("STATUS baseline reloaded from " + INSIGHTS_KEY)
+            except (subprocess.CalledProcessError, ValueError, OSError):
+                pass
+        saved = load_state(a.state) if a.state else None
+        if not loaded and a.state and det.load_baseline(saved, src.now(), max_age=7 * 86400):
+            out("STATUS baseline reloaded from " + a.state)
+        if saved and saved.get("models") and src.now() - int(saved.get("ts", 0)) <= 30 * 86400:
+            det.load_models(saved["models"])
+            out("STATUS models reloaded from %s (%d profiles)" % (a.state, len(det.profiles.p)))
+        last_save = time.time()
+        since = src.now() - 3600 - 700          # rebuild state from the last hour (hourly repeat)
+        n = 0
+        first = True
+        while True:
+            samples = group_samples(fetch_all(src, since))
+            if first and len(samples) > 1:      # history: rebuild open faults and flap scores, do not learn rates
+                det.replaying = True
+                run_samples(det, samples[:-1], lambda f: None)
+                det.replaying = False
+                samples = samples[-1:]
+            first = False
+            buf = []
+            run_samples(det, samples, lambda f: (emit(f), buf.append(f)))
+            if use_syslog:
+                syslog_findings(buf)
+            if samples:
+                since = samples[-1][0]
+                n += len(samples)
+                out("STATUS " + json.dumps(det.status()))
+                if a.publish:
+                    publish(det.snapshot())
+                if a.state and time.time() - last_save >= 3600:
+                    try:
+                        save_state(det, a.state)
+                    except (IOError, OSError) as e:
+                        out("STATUS state not saved: %s" % e)
+                    last_save = time.time()
+            if a.samples and n >= a.samples:
+                break
+            time.sleep(max(10, min(60, int(det.period or 60))))
+    else:
+        ap.print_help()
+
+
+if __name__ == "__main__":
+    main()

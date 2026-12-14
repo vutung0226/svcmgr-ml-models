@@ -1,0 +1,26 @@
+#!/bin/sh
+# install files to /flash/svc-insights (kept across reboots) and start the detector
+DIR=/flash/svc-insights
+mkdir -p $DIR
+chmod 755 $DIR
+cp -f /var/svc-insights/svc_detector.py /var/svc-insights/svc_models.py /var/svc-insights/svc_insights.py $DIR/
+cp -f /etc/svc-insights/svc-insights.sh $DIR/
+chmod 755 $DIR/svc-insights.sh
+# pkgmgr remove needs /flash/<running dir>/pkg/svc-insights/ (like the other packages): create it next to the deb
+for f in /flash/*/pkg/svc-insights_*.deb; do [ -f "$f" ] && mkdir -p "$(dirname "$f")/svc-insights"; done
+# config: keep the user's file on upgrade
+[ -f $DIR/svc-insights.conf ] || cp /etc/svc-insights/svc-insights.conf $DIR/
+if [ ! -x /bin/python3 ]; then
+    echo "svc-insights: /bin/python3 not found, detector not started"
+    exit 0
+fi
+# At boot pkgmgr re-installs the package before Redis (telemetry-agent) may be up: wait for Redis in the background
+# (up to 10 min), then start. Without Redis the detector has nothing to read.
+if redis-cli ping > /dev/null 2>&1; then
+    $DIR/svc-insights.sh start
+else
+    echo "svc-insights: Redis not up yet, detector starts when it answers (waiting up to 10 min)"
+    (trap '' HUP; n=0; while [ $n -lt 60 ]; do redis-cli ping > /dev/null 2>&1 && exec $DIR/svc-insights.sh start; sleep 10; n=$((n + 1)); done;
+     /usr/bin/logger -t svc-insights "not started: Redis not running after 10 min") > /dev/null 2>&1 < /dev/null &
+fi
+exit 0

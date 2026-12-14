@@ -1,0 +1,660 @@
+#!/usr/bin/env python3
+"""Unit tests for svc_detector (stdlib unittest): python3 -m unittest test_svc_detector -v"""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import json  # noqa: E402
+import svc_detector  # noqa: E402
+import svc_models  # noqa: E402
+import tempfile  # noqa: E402
+from svc_detector import Detector, group_samples  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+T0 = 1796700000
+P = 600
+
+
+def summ(i, **kw):
+    r = {"ts": T0 + i * P, "services": {"vxlan": [8, 0]}, "far-ends": [4, 0]}
+    r.update(kw)
+    return r
+
+
+def run(det, samples):
+    """samples: list of (i, [(kind, rec)], summary or None) -> list of findings."""
+    out = []
+    for i, recs, s in samples:
+        ts = T0 + i * P
+        recs = [(k, dict(r, ts=ts)) for k, r in recs]
+        out += det.update(ts, recs, s if s is not None else summ(i))
+    return out
+
+
+def kinds(fs, kind):
+    return [f for f in fs if f["finding"] == kind]
+
+
+class Layer1Rules(unittest.TestCase):
+    def test_fault_open_hourly_repeat_close(self):
+        det = Detector(warmup=1000)
+        fe_down = ("far_end", {"far-end": "2.2.2.2", "reason": "far-end-unreachable", "service-ids": [104],
+                               "changes": 1, "down-seconds": 300, "last-change": T0 - 300})
+        fe_rep = ("far_end", {"far-end": "2.2.2.2", "reason": "far-end-unreachable", "service-ids": [104]})
+        fe_up = ("far_end", {"far-end": "2.2.2.2", "changes": 1, "down-seconds": 100})
+        fs = run(det, [(0, [fe_down], None), (1, [], None), (6, [fe_rep], None), (7, [fe_up], None)])
+        self.assertEqual(len(kinds(fs, "fault")), 1, "hourly repeat must not open a second finding")
+        f = kinds(fs, "fault")[0]
+        self.assertEqual(f["severity"], "warning")
+        self.assertIn("routing", f["advice"])
+        self.assertEqual(f["service-ids"], [104])
+        c = kinds(fs, "fault-closed")
+        self.assertEqual(len(c), 1)
+        self.assertEqual(c[0]["advice"], "recovered")
+        self.assertEqual(c[0]["service-ids"], [104], "recovery record has no service-ids: keep the ones of the fault")
+
+    def test_spb_far_end_advice(self):
+        det = Detector(warmup=1000)
+        fs = run(det, [(0, [("far_end", {"far-end": "00:e0:b1:aa:bb:01", "bvlan": 4000,
+                                         "reason": "far-end-unreachable"})], None)])
+        self.assertIn("ISIS-SPB", kinds(fs, "fault")[0]["advice"])
+
+    def test_reason_change_and_cleared(self):
+        det = Detector(warmup=1000)
+        s1 = ("service", {"service-id": 7, "reason": "no-sap"})
+        s2 = ("service", {"service-id": 7, "reason": "no-sap-up", "saps-total": 2})
+        s3 = ("service", {"service-id": 7, "cleared": 1})
+        fs = run(det, [(0, [s1], None), (1, [s2], None), (2, [s3], None)])
+        self.assertEqual([f["reason"] for f in kinds(fs, "fault")], ["no-sap", "no-sap-up"])
+        self.assertEqual(kinds(fs, "fault")[0]["severity"], "info")
+        self.assertIn("removed", kinds(fs, "fault-closed")[0]["advice"])
+
+    def test_every_reason_has_an_action(self):
+        det = Detector(warmup=1000)
+        reasons = ["vrf-not-ready", "no-sap", "no-sap-up", "no-bind:spb-admin-down", "no-bind:no-spb-peer",
+                   "no-bind:no-remote-beb-isid", "no-bind:auto-discover-off", "no-bind:no-far-end",
+                   "no-bind:head-end-no-static-sdp", "binds-down", "license-suppressed"]
+        recs = [("service", {"service-id": i, "reason": r}) for i, r in enumerate(reasons)]
+        recs += [("port", {"port": "1/1/3", "reason": "port-oper-down", "saps-down": 1, "service-ids": [1]}),
+                 ("far_end", {"far-end": "1.1.1.1", "reason": "local-source-missing"}),
+                 ("far_end", {"far-end": "00:e0:b1:00:00:01", "reason": "far-end-removed"})]
+        fs = kinds(run(det, [(0, recs, None)]), "fault")
+        self.assertEqual(len(fs), len(recs))
+        for f in fs:
+            self.assertNotEqual(f["advice"], "see the reason", f["reason"])
+
+    def test_global_flags(self):
+        det = Detector(warmup=1000)
+        g1 = ("global", {"vxlan-source-ip-missing": 1, "spb-admin-down": 1})
+        g2 = ("global", {"spb-admin-down": 1})
+        g3 = ("global", {"cleared": 1})
+        fs = run(det, [(0, [g1], None), (1, [], None), (2, [g2], None), (3, [g3], None)])
+        opened = sorted(f["object"] for f in kinds(fs, "fault"))
+        self.assertEqual(opened, ["global spb-admin-down", "global vxlan-source-ip-missing"])
+        closed = [(f["ts"] - T0) // P for f in kinds(fs, "fault-closed")]
+        self.assertEqual(sorted(closed), [2, 3])
+        self.assertTrue(all("affected" in f["advice"] for f in kinds(fs, "fault")))
+
+
+class Layer2Flap(unittest.TestCase):
+    def test_raise_and_clear(self):
+        det = Detector(warmup=1000)
+        flap = ("far_end", {"far-end": "3.3.3.3", "service-ids": [105], "changes": 4, "down-seconds": 31})
+        fs = run(det, [(0, [flap], None)] + [(i, [], None) for i in range(1, 20)])
+        r = kinds(fs, "flapping")
+        self.assertEqual(len(r), 1)
+        self.assertEqual(r[0]["service-ids"], [105])
+        c = kinds(fs, "flapping-closed")
+        self.assertEqual(len(c), 1)
+        # H = 30 min = 3 samples: 4 -> below 1 after 2 half-lives + 1 sample
+        self.assertEqual((c[0]["ts"] - T0) // P, 7)
+
+    def test_slow_flap_accumulates(self):
+        det = Detector(warmup=1000)
+        one = ("port", {"port": "1/1/5", "service-ids": [1], "changes": 1})
+        fs = run(det, [(i, [one], None) for i in range(10)])
+        self.assertEqual(len(kinds(fs, "flapping")), 1, "1 change per sample must raise after a few samples")
+
+    def test_single_change_does_not_raise(self):
+        det = Detector(warmup=1000)
+        one = ("port", {"port": "1/1/5", "reason": "port-oper-down", "changes": 1})
+        self.assertEqual(kinds(run(det, [(0, [one], None)]), "flapping"), [])
+
+
+class Layer3Rate(unittest.TestCase):
+    def test_outage_raises_once_and_clears(self):
+        det = Detector(warmup=10)
+        samples = [(i, [], None) for i in range(20)]
+        samples += [(20 + i, [], summ(20 + i, **{"far-ends": [4, 3]})) for i in range(3)]
+        samples += [(23 + i, [], None) for i in range(3)]
+        fs = run(det, samples)
+        hi = kinds(fs, "rate-high")
+        self.assertEqual([f["reason"] for f in hi], ["far-ends-down"])
+        self.assertEqual((hi[0]["ts"] - T0) // P, 21, "needs 2 samples in a row")
+        self.assertEqual(len(kinds(fs, "rate-normal")), 1)
+        self.assertLess(det.rates["far-ends-down"].mean, 0.5, "anomalous samples are not learned")
+
+    def test_no_alarm_during_warmup_or_on_one_sample(self):
+        det = Detector(warmup=10)
+        samples = [(0, [], summ(0, **{"far-ends": [4, 4]}))] + [(i, [], None) for i in range(1, 20)]
+        samples += [(20, [], summ(20, **{"far-ends": [4, 4]}))] + [(21, [], None)]
+        self.assertEqual(kinds(run(det, samples), "rate-high"), [])
+
+    def test_stable_high_level_is_normal(self):
+        det = Detector(warmup=10)
+        samples = [(i, [], summ(i, services={"vxlan": [8, 3]})) for i in range(40)]
+        self.assertEqual(kinds(run(det, samples), "rate-high"), [])
+
+
+class Plumbing(unittest.TestCase):
+    def test_group_samples_and_period(self):
+        data = {"far_end": [{"ts": T0 + P, "far-end": "1.1.1.1", "reason": "far-end-unreachable"}],
+                "summary": [{"ts": T0}, {"ts": T0 + P}]}
+        g = group_samples(data)
+        self.assertEqual([x[0] for x in g], [T0, T0 + P])
+        self.assertEqual(len(g[1][1]), 1)
+        det = Detector()
+        for ts, recs, s in g:
+            det.update(ts, recs, s)
+        self.assertEqual(round(det.period), P)
+        self.assertEqual(det.warmup_samples(), 144)
+
+
+class Output(unittest.TestCase):
+    FE = {"far-end": "20.20.20.2", "reason": "far-end-unreachable", "service-ids": [102], "last-change": T0}
+
+    def test_snapshot_health_and_fields(self):
+        det = Detector(warmup=5)
+        run(det, [(0, [], None)])
+        self.assertEqual(det.snapshot()["status"]["health"], "ok")
+        run(det, [(1, [("service", {"service-id": 7, "reason": "no-sap"})], None)])
+        self.assertEqual(det.snapshot()["status"]["health"], "ok", "info fault only")
+        run(det, [(2, [("far_end", self.FE)], None)])
+        sn = det.snapshot()
+        self.assertEqual(sn["status"]["health"], "warning")
+        self.assertEqual(sn["faults"][0]["object"], "far-end 20.20.20.2", "warning first")
+        self.assertIn("routing", sn["faults"][0]["action"])
+        self.assertEqual(set(sn), {"status", "faults", "flapping", "rates", "recent", "baseline"})
+        run(det, [(3, [("global", {"spb-admin-down": 1})], None)])
+        self.assertEqual(det.snapshot()["status"]["health"], "critical")
+        self.assertEqual(det.snapshot()["recent"][0]["finding"], "fault", "newest first")
+
+    def test_bounded_size(self):
+        det = Detector(warmup=5)
+        recs = [("service", {"service-id": i, "reason": "no-sap", "service-ids": list(range(50))}) for i in range(3000)]
+        run(det, [(0, recs, None)])
+        sn = det.snapshot()
+        self.assertEqual(len(sn["faults"]), svc_detector.MAX_FAULTS)
+        self.assertEqual(sn["status"]["open-faults"], 3000)
+        self.assertLessEqual(len(sn["recent"]), svc_detector.MAX_RECENT)
+        size = sum(len(json.dumps(v)) for v in sn.values())
+        self.assertLess(size, 64 * 1024, size)
+
+    def test_publish_args_and_baseline_reload(self):
+        det = Detector(warmup=3)
+        run(det, [(i, [], summ(i, **{"far-ends": [4, 1]})) for i in range(6)])
+        got = []
+        svc_detector.publish(det.snapshot(), run=got.append)
+        args = got[0]
+        self.assertEqual(args[:3], ["redis-cli", "hset", "svc_insights"])
+        h = dict(zip(args[3::2], (json.loads(v) for v in args[4::2])))
+        det2 = Detector(warmup=3)
+        self.assertTrue(det2.load_baseline(h["baseline"], now=T0 + 6 * P))
+        self.assertEqual(det2.rates["far-ends-down"].n, 6)
+        self.assertAlmostEqual(det2.rates["far-ends-down"].mean, 1.0)
+        self.assertFalse(Detector().load_baseline(h["baseline"], now=T0 + 3 * 86400), "too old")
+
+
+class V03(unittest.TestCase):
+    def test_replay_rebuilds_faults_but_does_not_learn(self):
+        det = Detector(warmup=3)
+        det.replaying = True
+        fs = run(det, [(0, [("service", {"service-id": 7, "reason": "no-sap"})], summ(0, saps=[2000, 2000]))]
+                 + [(i, [], summ(i, saps=[2000, 2000])) for i in range(1, 10)])
+        det.replaying = False
+        self.assertIn("service 7", det.faults, "open fault rebuilt")
+        self.assertEqual(det.rates["saps-down"].n, 0, "history not learned")
+        self.assertEqual(kinds(fs, "rate-high"), [])
+        self.assertEqual(det.recent, [], "history not in recent")
+        run(det, [(10, [], summ(10, saps=[2000, 0]))])
+        self.assertEqual(det.rates["saps-down"].n, 1)
+        self.assertEqual(det.rates["saps-down"].mean, 0)
+
+    def test_bulk_close_is_one_recent_entry(self):
+        det = Detector(warmup=3)
+        run(det, [(0, [("service", {"service-id": i, "reason": "no-sap"}) for i in range(300)]
+                   + [("far_end", Output.FE)], None)])
+        self.assertEqual(len(det.recent), 2)
+        bulk = [f for f in det.recent if f.get("count")][0]
+        self.assertEqual((bulk["object"], bulk["count"], bulk["reason"]), ("300 services", 300, "no-sap"))
+        self.assertEqual(len(bulk["objects"]), 5)
+        fs = run(det, [(1, [("service", {"service-id": i, "cleared": 1}) for i in range(300)], None)])
+        self.assertEqual(len(fs), 300, "emitted findings stay one per object")
+        self.assertEqual(det.recent[-1]["finding"], "fault-closed")
+        self.assertEqual(det.recent[-1]["count"], 300)
+
+    def test_small_groups_stay_individual(self):
+        out = svc_detector.compact([{"ts": 1, "finding": "fault", "object": "service %d" % i, "severity": "info",
+                                     "reason": "no-sap", "advice": "x"} for i in range(4)])
+        self.assertEqual(len(out), 4)
+
+
+class Tuning(unittest.TestCase):
+    def test_lab_outage_3_of_4_far_ends_with_one_always_down(self):
+        """9 Dec 24 h run: far end 9.9.9.9 always down (mean ~1.04), port down -> 4 of 4 for 6 samples."""
+        det = Detector(warmup=10)
+        base = [(i, [], summ(i, **{"far-ends": [4, 1]})) for i in range(30)]
+        base[5] = (5, [], summ(5, **{"far-ends": [4, 2]}))           # a little noise -> mean slightly above 1
+        out = [(30 + i, [], summ(30 + i, **{"far-ends": [4, 4]})) for i in range(6)]
+        back = [(36 + i, [], summ(36 + i, **{"far-ends": [4, 1]})) for i in range(3)]
+        fs = run(det, base + out + back)
+        hi = kinds(fs, "rate-high")
+        self.assertEqual([f["reason"] for f in hi], ["far-ends-down"])
+        self.assertEqual((hi[0]["ts"] - T0) // P, 31)
+        self.assertEqual(len(kinds(fs, "rate-normal")), 1)
+        self.assertLess(det.rates["far-ends-down"].mean, 1.1, "outage not learned")
+
+    def test_two_extra_objects_at_low_level_do_not_alarm(self):
+        det = Detector(warmup=10)
+        fs = run(det, [(i, [], summ(i, **{"far-ends": [4, 1]})) for i in range(30)]
+                 + [(30 + i, [], summ(30 + i, **{"far-ends": [4, 3]})) for i in range(6)])
+        self.assertEqual(kinds(fs, "rate-high"), [])
+
+    def test_just_under_limit_is_learned_slowly(self):
+        det = Detector(warmup=10)
+        run(det, [(i, [], summ(i, **{"far-ends": [4, 1]})) for i in range(30)]
+            + [(30 + i, [], summ(30 + i, **{"far-ends": [4, 3]})) for i in range(6)])
+        self.assertLess(det.rates["far-ends-down"].mean, 1.2)
+
+
+class Config(unittest.TestCase):
+    def _load(self, text):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as f:
+            f.write(text)
+        try:
+            return svc_detector.load_config(f.name)
+        finally:
+            os.unlink(f.name)
+
+    def test_shipped_file_gives_the_defaults(self):
+        kw, warn = svc_detector.load_config(os.path.join(HERE, "pkg", "etc", "svc-insights.conf"))
+        self.assertEqual(warn, [])
+        det_kw, opt = svc_detector.split_options(kw)
+        self.assertEqual(Detector(**det_kw).config(), Detector().config())
+        self.assertEqual(opt, svc_detector.OPTION_DEFAULTS)
+
+    def test_values_applied(self):
+        kw, warn = self._load("k = 3\nmin_excess=4 # comment\nn_above = 3\nwarmup = 50\n")
+        self.assertEqual(warn, [])
+        c = Detector(**kw).config()
+        self.assertEqual((c["k"], c["min_excess"], c["n_above"], c["warmup"]), (3.0, 4.0, 3, 50))
+
+    def test_m2_values_applied_and_l3_kept(self):
+        kw, warn = self._load("m2_n_above = 4\nm2_min_excess = 8\n")
+        self.assertEqual(warn, [])
+        c = Detector(**kw).config()
+        self.assertEqual((c["m2_n_above"], c["m2_min_excess"], c["n_above"], c["min_excess"]), (4, 8.0, 2, 2.5))
+
+    def test_bad_lines_ignored_with_warning(self):
+        kw, warn = self._load("bogus = 1\nk = abc\nalpha = 9\nno equals here\nn_above = 2\nmode = act\n")
+        self.assertEqual(kw, {"n_above": 2})
+        self.assertEqual(len(warn), 5)
+
+    def test_clear_must_be_below_raise(self):
+        kw, warn = self._load("raise_at = 2\nclear_at = 3\n")
+        self.assertEqual(kw, {})
+        self.assertEqual(len(warn), 1)
+
+    def test_missing_file(self):
+        kw, warn = svc_detector.load_config("/nonexistent/svc.conf")
+        self.assertEqual((kw, len(warn)), ({}, 1))
+
+    def test_status_shows_config(self):
+        self.assertEqual(Detector(k=3.0).status()["config"]["k"], 3.0)
+
+
+class V05(unittest.TestCase):
+    def _fault_cycle(self):
+        det = Detector(warmup=1000)
+        down = {"far-end": "2.2.2.2", "reason": "far-end-unreachable", "service-ids": [104], "changes": 1}
+        up = {"far-end": "2.2.2.2", "changes": 1}
+        return run(det, [(0, [("far_end", down)], None), (1, [("far_end", up)], None)])
+
+    def test_old_new_status(self):
+        fs = self._fault_cycle()
+        f = [x for x in fs if x["finding"] == "fault"][0]
+        c = [x for x in fs if x["finding"] == "fault-closed"][0]
+        self.assertEqual((f["old-status"], f["new-status"]), ("up", "down: far-end-unreachable"))
+        self.assertEqual((c["old-status"], c["new-status"]), ("down: far-end-unreachable", "up"))
+
+    def test_syslog_line_and_level(self):
+        calls = []
+        f = self._fault_cycle()[0]
+        self.assertTrue(svc_detector.send_syslog(f, run=calls.append))
+        cmd = calls[0]
+        self.assertEqual(cmd[:4], ["logger", "-t", "svc-insights", "-p"])
+        self.assertEqual(cmd[4], "user.warning")
+        self.assertIn("far-end 2.2.2.2 up -> down: far-end-unreachable services 104", cmd[5])
+        self.assertFalse(svc_detector.send_syslog({"finding": "status", "object": "x"}, run=calls.append))
+
+    def test_syslog_bulk_grouped_and_capped(self):
+        calls = []
+        many = [{"ts": 1, "finding": "fault", "object": "service %d" % i, "severity": "info", "reason": "no-sap",
+                 "advice": "x"} for i in range(300)]
+        many += [{"ts": 1, "finding": "fault", "object": "far-end 10.0.0.%d" % i, "severity": "warning",
+                  "reason": "far-end-unreachable", "advice": "y"} for i in range(3)]
+        n = svc_detector.syslog_findings(many, run=calls.append)
+        self.assertEqual(n, 4)                     # 1 grouped line + 3 far ends
+        self.assertIn("300 services", calls[0][5])
+
+    def test_state_file_round_trip(self):
+        import tempfile
+        det = Detector(warmup=5)
+        run(det, [(i, [], summ(i, **{"far-ends": [4, 1]})) for i in range(20)])
+        path = os.path.join(tempfile.mkdtemp(), "state.json")
+        svc_detector.save_state(det, path)
+        det2 = Detector(warmup=5)
+        self.assertTrue(det2.load_baseline(svc_detector.load_state(path), T0 + 19 * P, max_age=7 * 86400))
+        self.assertAlmostEqual(det2.rates["far-ends-down"].mean, det.rates["far-ends-down"].mean)
+        self.assertEqual(det2.rates["far-ends-down"].n, det.rates["far-ends-down"].n)
+        self.assertIsNone(svc_detector.load_state(path + ".missing"))
+
+    def test_options_parsed(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as fh:
+            fh.write("enable = no\nsyslog = no\nk = 3\n")
+        kw, warn = svc_detector.load_config(fh.name)
+        os.unlink(fh.name)
+        det_kw, opt = svc_detector.split_options(kw)
+        self.assertEqual((warn, det_kw), ([], {"k": 3.0}))
+        self.assertEqual(opt, {"enable": "no", "mode": "advise", "syslog": "no"})
+
+
+class ModelV2(unittest.TestCase):
+    """M1 per-object profile, M2 seasonal baseline (svc_models)."""
+    SAP = ("port", {"port": "1/1/3", "reason": "port-oper-down", "service-ids": [7]})
+    UP = ("port", {"port": "1/1/3"})
+
+    def episode(self, det, start, minutes):
+        """port 1/1/3 down for `minutes`, sample every 60 s; returns findings."""
+        out = []
+        for i in range(minutes + 1):
+            ts = start + i * 60
+            r = dict(self.SAP[1], ts=ts, **{"last-change": start})
+            out += det.update(ts, [("port", r)], None)
+        ts = start + (minutes + 1) * 60
+        out += det.update(ts, [("port", {"port": "1/1/3", "ts": ts})], None)
+        return out
+
+    def test_short_down_is_normal_after_history_long_down_is_abnormal(self):
+        det = Detector(warmup=10 ** 6)
+        base = T0 + 2 * 3600
+        for d in range(8):                       # 8 nights: down 2-3 min
+            fs = self.episode(det, base + d * 86400, 2 + d % 2)
+            self.assertFalse(kinds(fs, "abnormal"), "short usual outage is not abnormal")
+        self.assertEqual(det.profiles.get("port 1/1/3").n, 8)
+        fs = self.episode(det, base + 9 * 86400 + 8 * 3600, 3 * 60)        # 3 h at another hour of day
+        ab = kinds(fs, "abnormal")
+        self.assertEqual(len(ab), 1, "raised once")
+        self.assertIn("earlier episode", ab[0]["why"])
+        self.assertIn("never went down at this hour", ab[0]["why"])
+        self.assertEqual(len(kinds(fs, "abnormal-closed")), 1, "closed with the fault")
+        self.assertEqual(det.snapshot()["status"]["abnormal"], 0)
+
+    def test_prior_operational_vs_config(self):
+        det = Detector(warmup=10 ** 6)
+        det.update(T0, [("service", {"service-id": 9, "reason": "no-sap", "last-change": T0}),
+                        ("port", {"port": "1/1/9", "reason": "port-oper-down", "last-change": T0})], None)
+        det.update(T0 + 2 * 86400, [], None)
+        sc = dict((o, f["score"]) for o, f in det.faults.items())
+        self.assertLess(sc["service 9"], svc_detector.svc_models.ABNORMAL_AT, "config reason starts as likely normal")
+        self.assertGreater(sc["port 1/1/9"], sc["service 9"], "operational reason is more suspect")
+
+    def test_mark_normal_suppresses_abnormal(self):
+        det = Detector(warmup=10 ** 6)
+        det.mark_normal("port 1/1/3")
+        fs = self.episode(det, T0, 3 * 60 * 24)
+        self.assertFalse(kinds(fs, "abnormal"))
+        self.assertEqual(det.snapshot()["faults"], [], "closed")
+
+    def test_chronic_fault_flagged_once(self):
+        det = Detector(warmup=10 ** 6)
+        r = {"port": "1/1/4", "reason": "no-sap-up", "last-change": T0}
+        fs = []
+        for day in (0, 3, 7, 8):
+            fs += det.update(T0 + day * 86400, [("port", dict(r, ts=T0 + day * 86400))], None)
+        self.assertEqual(len(kinds(fs, "chronic")), 1)
+        self.assertTrue(det.snapshot()["faults"][0]["chronic"])
+
+    def test_profiles_state_round_trip_and_bound(self):
+        det = Detector(warmup=10 ** 6)
+        self.episode(det, T0, 3)
+        det.mark_normal("service 5")
+        st = json.loads(json.dumps(det.models_state()))
+        d2 = Detector(warmup=10 ** 6)
+        d2.load_models(st)
+        self.assertEqual(d2.profiles.get("port 1/1/3").durs, det.profiles.get("port 1/1/3").durs)
+        self.assertTrue(d2.profiles.get("service 5").normal)
+        d2.load_models({"profiles": {"x": "bad"}, "seasonal": {"how": {"a": {"x": [1]}}}})   # garbage: no crash
+        sm = svc_detector.svc_models
+        for i in range(sm.MAX_PROFILES + 10):
+            det.profiles.get("o%d" % i, create=True).last = i
+        self.assertLessEqual(len(det.profiles.p), sm.MAX_PROFILES)
+
+    def seasonal_days(self, det, days, spike=None, per=600):
+        """days of samples every `per` s, count 0 except spike=(hour_of_day, count) every day; summary far-ends down."""
+        out = []
+        start = (T0 // 86400 + 1) * 86400                  # midnight UTC
+        for d in range(days):
+            for k in range(86400 // per):
+                ts = start + d * 86400 + k * per
+                n = spike[1] if spike and (ts // 3600) % 24 == spike[0] else 0
+                out += det.update(ts, [], {"ts": ts, "services": {}, "far-ends": [10, n], "saps": [4, 0],
+                                           "ports-down": 0})
+        return out
+
+    def test_seasonal_expected_burst_is_not_alert_after_learning(self):
+        det = Detector(warmup=100, m2_alerts=True)
+        fs = self.seasonal_days(det, 2, spike=(3, 8))
+        self.assertTrue(kinds(fs, "rate-high"), "first days: the burst at 03 UTC is a surprise for the rate layer")
+        fs = self.seasonal_days(det, 4, spike=(3, 8))
+        # day 3 is already known by hour-of-day (3 distinct days needed): from day 4 on no alert at all
+        late = [f for f in fs if f["ts"] >= (T0 // 86400 + 1) * 86400 + 3 * 86400]
+        self.assertFalse(kinds(late, "rate-high"), "expected burst: rate layer suppressed")
+        self.assertFalse(kinds(late, "seasonal-high"), "expected burst: no seasonal alert")
+
+    def burst(self, det):
+        self.seasonal_days(det, 4, spike=(3, 8))
+        start = (T0 // 86400 + 1) * 86400 + 4 * 86400
+        fs = []
+        for k in range(18):                                # 08:00 ... burst at an hour the switch never has one
+            ts = start + 8 * 3600 + k * 600
+            n = 9 if 2 <= k <= 6 else 0
+            fs += det.update(ts, [], {"ts": ts, "services": {}, "far-ends": [10, n], "saps": [4, 0], "ports-down": 0})
+        return fs
+
+    def test_m2_alerts_off_by_default_since_070(self):
+        det = Detector(warmup=100)
+        fs = self.burst(det)
+        self.assertFalse(kinds(fs, "seasonal-high"), "0.7.0: M2 raises no alert by default")
+        self.assertTrue(kinds(fs, "rate-high"), "rate layer still alerts at an unexpected time")
+        self.assertIsNotNone(det.seasonal.expect((T0 // 86400 + 1) * 86400 + 4 * 86400 + 3 * 3600, "far-ends-down"),
+                             "M2 still learns (L3 uses it)")
+        self.assertFalse(det.config()["m2_alerts"])
+        kw, _w = svc_detector.load_config(self.conf("m2_alerts = yes\n"))
+        self.assertTrue(svc_detector.split_options(kw)[0]["m2_alerts"])
+
+    def conf(self, text):
+        fh = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
+        fh.write(text)
+        fh.close()
+        self.addCleanup(os.unlink, fh.name)
+        return fh.name
+
+    def test_seasonal_unexpected_burst_alerts_and_clears(self):
+        det = Detector(warmup=100, m2_alerts=True)
+        fs = self.burst(det)
+        sh = kinds(fs, "seasonal-high")
+        self.assertEqual(len(sh), 1)
+        self.assertEqual(sh[0]["source"], "hour-of-day")
+        self.assertEqual(len(kinds(fs, "seasonal-normal")), 1)
+        self.assertTrue(kinds(fs, "rate-high"), "rate layer still alerts at an unexpected time")
+
+    def test_seasonal_state_round_trip(self):
+        det = Detector(warmup=100)
+        self.seasonal_days(det, 3, spike=(3, 8))
+        d2 = Detector(warmup=100)
+        d2.load_models(json.loads(json.dumps(det.models_state())))
+        ts = (T0 // 86400 + 1) * 86400 + 5 * 86400 + 3 * 3600
+        self.assertEqual(d2.seasonal.expect(ts, "far-ends-down"), det.seasonal.expect(ts, "far-ends-down"))
+        self.assertIsNotNone(d2.seasonal.expect(ts, "far-ends-down"))
+
+    def test_models_off_gives_v05_behaviour(self):
+        det = Detector(warmup=100, models=False)
+        fs = self.episode(det, T0, 3 * 60)
+        self.assertFalse(kinds(fs, "abnormal"))
+
+
+class ModelV2Occupancy(unittest.TestCase):
+    """v0.6.2: hour-of-week occupancy and the one-hour ramp for operational faults (ml_eval/simnet.py findings)."""
+    def test_operational_without_history_abnormal_within_an_hour(self):
+        p = svc_detector.svc_models.Profile()
+        self.assertLess(p.score(5 * 60, T0, "far-end-unreachable", "far_end")[0], 0.8)
+        self.assertGreaterEqual(p.score(60 * 60, T0, "far-end-unreachable", "far_end")[0], 0.8)
+        self.assertLess(p.score(7 * 86400, T0, "no-sap", "service")[0], 0.8, "config fault never abnormal by age")
+
+    def _weekly(self, hours_down):
+        p = svc_detector.svc_models.Profile()
+        for w in range(3):                       # 3 weeks: down Saturday 00:00 for hours_down hours
+            st = T0 + w * 604800 + 5 * 86400
+            p.add_episode(st, hours_down * 3600, st + hours_down * 3600)
+            for d in range(5):                   # and 12 h every weekday night
+                st = T0 + w * 604800 + d * 86400 + 19 * 3600
+                p.add_episode(st, 12 * 3600, st + 12 * 3600)
+        return p
+
+    def test_usual_hour_of_week_is_not_abnormal(self):
+        p = self._weekly(48)
+        st = T0 + 3 * 604800 + 4 * 86400 + 19 * 3600            # Friday 19:00, now Saturday 10:00 (15 h, longer than usual)
+        sc, why = p.score(15 * 3600, st, "port-oper-down", "port", weeks=3)
+        self.assertLess(sc, 0.6)
+        self.assertIn("usually down at this hour of the week", why)
+
+    def test_rare_hour_of_week_is_abnormal(self):
+        p = self._weekly(48)
+        st = T0 + 3 * 604800 + 2 * 86400 + 10 * 3600            # Wednesday 10:00: never down then
+        sc, why = p.score(30 * 60, st, "port-oper-down", "port", weeks=3)
+        self.assertGreaterEqual(sc, 0.8)
+        self.assertIn("rarely down at this hour of the week", why)
+
+    def test_occupancy_saved_and_loaded(self):
+        p = self._weekly(48)
+        q = svc_detector.svc_models.Profile.load(json.loads(json.dumps(p.dump())))
+        self.assertEqual(q.occ, p.occ)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class V063Memory(unittest.TestCase):
+    """0.6.3: compact storage (int16 / float32 arrays) and JSON + zlib state, old state still loads."""
+
+    def test_profile_int16_minutes(self):
+        p = svc_models.Profile()
+        p.add_episode(T0, 90, T0 + 90)                 # 1.5 min -> 2 min (rounded up)
+        p.add_episode(T0, 10 ** 9, T0 + 10 ** 9)       # clamped to int16
+        self.assertEqual(p.durs.typecode, "h")
+        self.assertEqual(p.durs.tolist(), [2, 32767])
+        self.assertEqual(p.hours.typecode, "h")
+
+    def test_seasonal_float32(self):
+        s = svc_models.Seasonal()
+        for w in range(3):
+            s.learn(T0 + w * 7 * 86400, "far-ends-down", 3)
+        t = s.how["far-ends-down"]
+        self.assertEqual((t.mean.typecode, t.n.typecode, t.seen.typecode), ("f", "h", "h"))
+        self.assertEqual(s.expect(T0 + 21 * 86400, "far-ends-down")[2], "hour-of-week")
+
+    def test_state_zlib_and_old_format(self):
+        det = svc_detector.Detector(models=True)
+        p = det.profiles.get("port 1/1/3", create=True)
+        p.add_episode(T0, 600, T0 + 600)
+        det.seasonal.learn(T0, "ports-down", 2)
+        path = os.path.join(tempfile.mkdtemp(), "state.json")
+        svc_detector.save_state(det, path)
+        raw = open(path, "rb").read()
+        self.assertEqual(raw[:1], b"x", "zlib stream")
+        st = svc_detector.load_state(path)
+        self.assertEqual(st["models"]["profiles"]["port 1/1/3"]["d"], [10])
+        old = {"profiles": {"port 1/1/9": {"d": [600, 90], "h": [0] * 24, "n": 2, "m": 0, "t": T0}},
+               "seasonal": {"how": {"ports-down": {"5": [1.5, 10, 2, 100]}}, "hod": {}}}
+        with open(path, "w") as fh:
+            json.dump({"models": old}, fh)
+        st = svc_detector.load_state(path)
+        prof = svc_models.Profiles()
+        prof.load(st["models"]["profiles"])
+        self.assertEqual(prof.get("port 1/1/9").durs.tolist(), [10, 2], "0.6.2 seconds converted to minutes")
+        sea = svc_models.Seasonal()
+        sea.load(st["models"]["seasonal"])
+        self.assertAlmostEqual(sea.how["ports-down"].mean[5], 1.5)
+        self.assertEqual(sea.how["ports-down"].seen[5], 2)
+
+
+class M4Rare(unittest.TestCase):
+    """0.6.5: rare switch pattern (rare-template) as the M1 partner."""
+
+    def learned(self):
+        m = svc_models.RarePattern(k=3, n=5, q=0.995)
+        usual = ([0, 1, 4, 2, 0, 1], [1, 2, 6, 3, 0, 2], [0, 0, 2, 1, 0, 0])
+        for i in range(2 * 1440):                       # day 1 scale, day 2 templates (60 s samples)
+            self.assertIsNone(m.step(usual[i % 3], 60))
+        self.assertEqual(m.phase(), "ready")
+        return m
+
+    def test_learn_then_raise_on_new_pattern_and_clear(self):
+        m = self.learned()
+        ev = [m.step([9, 0, 45, 0, 9, 0], 60) for _ in range(5)]
+        self.assertIn("raise", ev, "far ends down + changes never seen: rare")
+        self.assertIn("far-ends-down 9", m.why([9, 0, 45, 0, 9, 0]))
+        ev = [m.step([0, 1, 4, 2, 0, 1], 60) for _ in range(12)]
+        self.assertIn("clear", ev)
+
+    def test_hot_sample_not_learned_and_state_roundtrip(self):
+        m = self.learned()
+        n0 = m.total
+        m.step([9, 0, 45, 0, 9, 0], 60)
+        self.assertEqual(m.total, n0, "a hot sample is not learned")
+        m2 = svc_models.RarePattern(k=3, n=5)
+        m2.load(json.loads(json.dumps(m.dump())))
+        self.assertEqual((m2.thr, m2.total, m2.lo, m2.phase()), (m.thr, m.total, m.lo, "ready"))
+        half = svc_models.RarePattern()
+        half.step([1, 2, 3, 4, 5, 6], 60)
+        h2 = svc_models.RarePattern()
+        h2.load(json.loads(json.dumps(half.dump())))
+        self.assertEqual((h2.count, h2.phase(), h2.hist[0]), (1, "scale", {1: 1}))
+
+    def test_detector_finding_config_and_switch_off(self):
+        det = svc_detector.Detector()
+        self.assertEqual(det.config()["m4_k"], 10)
+        det.rare = self.learned()
+        out = []
+        for i in range(6):
+            summ = {"ts": 1000 + 60 * i, "far-ends": [10, 9], "saps": [10, 0], "ports-down": 0, "services": {"vxlan": [50, 45]}}
+            out += det.update(1000 + 60 * i, [], summ)
+        self.assertTrue(any(f["finding"] == "rare-pattern" for f in out))
+        self.assertEqual(det.health(), "critical" if any(r.alert for r in det.rates.values()) else "warning")
+        self.assertEqual(det.snapshot()["status"]["rare-pattern"]["alert"], True)
+        kw, warn = {}, []
+        with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as fh:
+            fh.write("m4 = no\nm4_k = 8\nm4_q = 0.5\n")
+        kw, warn = svc_detector.load_config(fh.name)
+        os.unlink(fh.name)
+        det_kw, opt = svc_detector.split_options(kw)
+        self.assertEqual((det_kw.get("m4"), det_kw.get("m4_k"), "m4" in opt), (False, 8, False))
+        self.assertTrue(any("m4_q" in w for w in warn), "q outside 0.9..0.9999 ignored")
+        off = svc_detector.Detector(**det_kw)
+        off.update(1000, [], {"ts": 1000, "far-ends": [1, 0]})
+        self.assertEqual(off.rare.count, 0, "m4 = no: M4 not fed")

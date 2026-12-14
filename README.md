@@ -1,0 +1,34 @@
+# svc-insights
+
+Service Manager telemetry detector for OmniSwitch (AOS 8). Runs on the switch, reads the svcCmm records in the
+local Redis (`svc_ts_summary`, `svc_ts_far_end`, `svc_ts_service`, `svc_ts_port`, `svc_ts_global`, written by
+svcCmm `smgr_telemetry.cpp`) and writes its findings to the Redis hash `svc_insights` (shown by `svc_insights.py`).
+Python 3 standard library only.
+
+## Layers and models
+| | What | Where |
+|---|---|---|
+| L1 rules | a record with a reason opens a fault (with the action), an up / cleared record closes it | svc_detector.py |
+| L2 flap score | per object: score decays with a half-life, +1 per change; raise >= 4, clear < 1 | svc_detector.py |
+| L3 event rate | EWMA baseline of 5 switch series; alert when x > mean + k*sqrt(mean) and x - mean >= max(min_excess, min_excess_frac * objects) | svc_detector.py |
+| M1 profile | per object: is this fault normal for this object (durations, hour of week) -> abnormal / chronic | svc_models.Profiles |
+| M2 seasonal | expected count per hour of week; used by L3 (an expected count is not an alert); own alerts off by default | svc_models.Seasonal |
+| M4 rare pattern | rare / new mix of 6 switch counts (rare-template); 2 days learning, 10 of 15 samples rare | svc_models.RarePattern |
+| S1 (optional) | supervised trees trained off-box, loaded from a model file | svc_s1.py |
+
+## Files
+- `svc_detector.py` detector (replay / live / dump), config file, syslog, state on flash
+- `svc_models.py` M1, M2, M4; `svc_s1.py` S1 loader
+- `svc_insights.py` "show insights" view of the `svc_insights` hash
+- `test_svc_detector.py` unit tests: `python3 -m unittest test_svc_detector`
+- `pkg/` deb layout (`DEBIAN/` scripts, `etc/svc-insights.conf`, `etc/svc-insights.sh`); `build_deb.sh` -> `dist/`
+- `tools/` bench_mem_cpu.py (RAM / CPU at scale), run24h.py (24 h lab run with fault injection), svcins_stats.sh
+
+## Build and install
+```
+python3 -m unittest test_svc_detector
+sh build_deb.sh                      # dist/svc-insights_<version>_all.deb (version from pkg/DEBIAN/control)
+```
+On the switch the deb is installed with pkgmgr (deb in /flash/<running dir>/pkg/, see the ML model document).
+
+Design and results: svcmgr-agent docs/svc_telemetry_ml_model.md, report_svc_ml_models.html.

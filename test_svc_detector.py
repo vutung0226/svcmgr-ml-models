@@ -719,9 +719,10 @@ class V071(unittest.TestCase):
         def fake(cmd, timeout):
             self.assertEqual(cmd[1:3], ["-h", "127.10.1.65"])
             if "get" in cmd:
-                return store[svc_detector.STATE_KEY] + b"\n"
+                return store[cmd[-1]] + b"\n"
             return b"{}\n%d\n" % (T0 + 2 * P)
         path = os.path.join(tempfile.mkdtemp(), "state.json")
+        self.assertEqual(svc_detector.master_state_ts("127.10.1.65", run=fake), T0 + 2 * P, "0.7.2 ts key")
         self.assertEqual(svc_detector.find_master(T0 + 3 * P, ["127.10.1.65"], run=fake), "127.10.1.65")
         self.assertEqual(svc_detector.pull_state("127.10.1.65", path, run=fake), T0 + 2 * P)
         self.assertIn(svc_detector.obj_id(*self.FE), svc_detector.load_state(path)["faults"])
@@ -738,6 +739,28 @@ class V071(unittest.TestCase):
             raise svc_detector.subprocess.TimeoutExpired(cmd, timeout)
         self.assertEqual(svc_detector.newest_summary("127.10.2.65", run=dead), 0)
         self.assertEqual(svc_detector.pull_state("127.10.2.65", "/nonexistent/x", run=dead), 0)
+
+    def test_master_state_ts_no_key(self):
+        self.assertEqual(svc_detector.master_state_ts("127.10.1.65", run=lambda cmd, timeout: b"\n"), 0, "0.7.1 master")
+
+        def dead(cmd, timeout):
+            raise svc_detector.subprocess.TimeoutExpired(cmd, timeout)
+        self.assertEqual(svc_detector.master_state_ts("127.10.1.65", run=dead), 0)
+
+    def test_save_due(self):
+        due = svc_detector.save_due
+        self.assertFalse(due(1000 + 59, 1000, 15, True), "fault changed: not before SAVE_GAP")
+        self.assertTrue(due(1000 + 60, 1000, 15, True), "fault changed: saved after SAVE_GAP, not after 15 min")
+        self.assertFalse(due(1000 + 600, 1000, 15, False))
+        self.assertTrue(due(1000 + 900, 1000, 15, False), "periodic")
+
+    def test_state_kinds_cover_saved_fault_fields(self):
+        det = Detector(warmup=5)
+        out = run(det, [(i, [self.FE], None) for i in range(3)])
+        self.assertIn("fault", {f["finding"] for f in out})
+        for k in ("fault", "fault-closed", "abnormal", "abnormal-closed", "chronic"):
+            self.assertIn(k, svc_detector.STATE_KINDS)
+        self.assertNotIn("rate-high", svc_detector.STATE_KINDS, "not in the saved fault fields")
 
     def test_new_config_keys(self):
         fh = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)

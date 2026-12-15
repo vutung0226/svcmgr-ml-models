@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.2 (14 Dec 2026)
+- The master saves + publishes its state soon after an open fault changes (fault, fault-closed, abnormal,
+  abnormal-closed, chronic; at most every 60 s), not only every `save_min`. HW ISSU on OS6900 VC (0.7.1): the copy
+  was the 15-min old save, so the new master raised `abnormal` again for 5 faults.
+- The state ts is also published (`svc_insights_state_ts`); a standby reads it every loop (about 1 min) and pulls the
+  state only when it is newer. The master is still looked up every `save_min`. A 0.7.1 master (no ts key) is
+  copied every `save_min` as before.
 ## 0.7.1 (14 Dec 2026)
 - VC: the master keeps a copy of its learned state in its Redis (`svc_insights_state`); the detector on every other
   CMM (no records in its own Redis) copies it to its own state file over the VC internal network (`sync = yes`).

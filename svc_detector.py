@@ -68,7 +68,7 @@ ADVICE = {
 GLOBAL_FLAGS = ("vxlan-source-ip-missing", "l2gre-source-ip-missing", "vxlan-vrf-not-ready", "l2gre-vrf-not-ready",
                 "spb-admin-down")
 SERIES = ("far-ends-down", "saps-down", "ports-down", "services-down", "flap-events")
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 BULK_MIN = 5              # recent: 5+ findings of the same kind in one sample -> one grouped entry
 INSIGHTS_KEY = "svc_insights"
 MAX_FAULTS = 100          # Redis budget (round 8): svc_insights hash about 50 KB at most
@@ -717,7 +717,17 @@ def blob_ts(blob):
 # of the telemetry-agent binds 0.0.0.0) and writes it to its own state file. After a takeover the new master loads it.
 STATE_KEY = "svc_insights_state"
 STATE_MAX = 4 << 20             # bytes of base64; a bigger state stays on flash only
+STATE_TS_KEY = STATE_KEY + "_ts"  # 0.7.2: ts of the copy, so a standby polls a few bytes and pulls only a newer state
 REDIS_TIMEOUT = 10
+# 0.7.2: findings that change the open faults kept in the state; the master saves + publishes right after them
+# (at most every SAVE_GAP seconds) so the copy on the other CMMs is current at a takeover
+STATE_KINDS = frozenset(("fault", "fault-closed", "abnormal", "abnormal-closed", "chronic"))
+SAVE_GAP = 60
+
+
+def save_due(now, last_save, save_min, dirty):
+    """Periodic save every save_min minutes, or soon after an open fault changed."""
+    return now - last_save >= 60 * save_min or (dirty and now - last_save >= SAVE_GAP)
 
 
 def redis(args, host=None, run=subprocess.check_output, timeout=REDIS_TIMEOUT):
@@ -735,7 +745,18 @@ def publish_state(blob, run=_redis_stdin):
     if len(b) > STATE_MAX:
         return 0
     run(["redis-cli", "-x", "set", STATE_KEY], b)
+    ts = blob_ts(blob)
+    if ts > 0:
+        run(["redis-cli", "-x", "set", STATE_TS_KEY], str(ts).encode())
     return len(b)
+
+
+def master_state_ts(ip, run=subprocess.check_output):
+    """ts of the state copy in the master's Redis, 0 if none / no answer (0.7.1 master: no ts key)."""
+    try:
+        return int(redis(["--raw", "get", STATE_TS_KEY], ip, run, timeout=2).strip() or 0)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
+        return 0
 
 
 def local_addrs():
@@ -989,11 +1010,15 @@ def main():
         standby = False                          # VC: another CMM writes the records; we only copy its state
         last_local = time.time()                 # last time our own Redis had new records
         next_sync = 0
+        master = None                            # standby: CMM whose Redis has the records (VC master)
+        copied_ts = 0                            # standby: ts of the last state seen on the master
+        dirty = False                            # an open fault changed since the last save
         peers = peer_addrs() if use_sync else []
         while True:
             samples = group_samples(fetch_all(src, since))
             if samples and standby:              # takeover: we are the master now; start from the copied state
                 standby = False
+                master = None
                 out("STATUS records in the local Redis again: active, state from " + a.state)
                 det = state["det"] = make_det(announce=False)
                 since = src.now() - 3600 - 700
@@ -1010,6 +1035,7 @@ def main():
             run_samples(det, samples, lambda f: (emit(f), buf.append(f)))
             if use_syslog:
                 syslog_findings(buf)
+            dirty = dirty or any(f.get("finding") in STATE_KINDS for f in buf)
             if samples:
                 last_local = time.time()
                 since = samples[-1][0]
@@ -1017,7 +1043,8 @@ def main():
                 out("STATUS " + json.dumps(det.status()))
                 if a.publish:
                     publish(det.snapshot())
-                if a.state and time.time() - last_save >= 60 * det.save_min:
+                if a.state and save_due(time.time(), last_save, det.save_min, dirty):
+                    dirty = False
                     try:
                         blob = save_state(det, a.state)
                         if use_sync and peers:
@@ -1025,16 +1052,21 @@ def main():
                     except (IOError, OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
                         out("STATUS state not saved: %s" % e)
                     last_save = time.time()
-            elif peers and time.time() - last_local >= 600 and time.time() >= next_sync:
-                next_sync = time.time() + 60 * det.save_min
-                m = find_master(src.now(), peers)
-                if m:
-                    if not standby:
-                        out("STATUS standby: no new records here, %s has them (VC master); copying its state" % m)
+            elif peers and time.time() - last_local >= 600:
+                found = False
+                if master is None or time.time() >= next_sync:   # (re)find the master every save_min
+                    next_sync = time.time() + 60 * det.save_min
+                    master, found = find_master(src.now(), peers), True
+                    if master and not standby:
+                        out("STATUS standby: no new records here, %s has them (VC master); copying its state" % master)
                         standby = True
-                    ts = pull_state(m, a.state)
-                    if ts:
-                        out("STATUS state copied from %s (ts %d)" % (m, ts))
+                if master:
+                    mts = master_state_ts(master)            # a few bytes each loop; pull only a newer state
+                    if mts > copied_ts or (found and not mts):
+                        ts = pull_state(master, a.state)
+                        copied_ts = max(copied_ts, mts, ts)
+                        if ts:
+                            out("STATUS state copied from %s (ts %d)" % (master, ts))
             if a.samples and n >= a.samples:
                 break
             time.sleep(max(10, min(60, int(det.period or 60))))

@@ -5,7 +5,7 @@ Installed-Size: 40
 Priority: optional
 Architecture: all
 Depends: aos-base (>= 7.X.X.1-10000)
-Target-AOS-platforms: OS6870
+Target-AOS-platforms: OS6870 OS6900 OS6920 OS6860N OS6570 OS6575
 Patch-Type: major
 Maintainer: Admin <admin@al-enterprise.com>
 Description: Service Manager telemetry detector (prototype)

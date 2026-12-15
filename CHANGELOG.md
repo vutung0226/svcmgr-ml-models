@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.1 (14 Dec 2026)
+- VC: the master keeps a copy of its learned state in its Redis (`svc_insights_state`); the detector on every other
+  CMM (no records in its own Redis) copies it to its own state file over the VC internal network (`sync = yes`).
+  After a takeover the new master starts from that state instead of learning again (L3 1 day, M4 2 days).
+- Open faults are saved in the state: after a restart or takeover a fault with the same reason is not announced
+  again (no duplicate syslog); one not reported again within `confirm_samples` (5) samples is closed.
+- Settle after a gap in the data (>= 2 periods): `settle_samples` (10) samples without L3 / M2 / M4 alerts or
+  learning; L1 faults and L2 flaps still run. A gap is no longer averaged into the period.
+- State saved every `save_min` (15) minutes instead of hourly (a chassis reload sends no SIGTERM).
+- Every redis-cli call has a timeout (postinst, start script, detector): `redis-cli ping` blocks when Redis is down.
 ## 0.7.0 (14 Dec 2026)
 - M2 "seasonal-high" alerts off by default (`m2_alerts = no`); M2 still learns and L3 uses it.
 - L3 minimum excess relative to the size of the series: `min_excess_frac = 0.05` (max with `min_excess`).

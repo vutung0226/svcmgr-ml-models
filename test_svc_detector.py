@@ -195,7 +195,7 @@ class Output(unittest.TestCase):
         det = Detector(warmup=3)
         run(det, [(i, [], summ(i, **{"far-ends": [4, 1]})) for i in range(6)])
         got = []
-        svc_detector.publish(det.snapshot(), run=got.append)
+        svc_detector.publish(det.snapshot(), run=lambda a, timeout: got.append(a))
         args = got[0]
         self.assertEqual(args[:3], ["redis-cli", "hset", "svc_insights"])
         h = dict(zip(args[3::2], (json.loads(v) for v in args[4::2])))
@@ -369,7 +369,7 @@ class V05(unittest.TestCase):
         os.unlink(fh.name)
         det_kw, opt = svc_detector.split_options(kw)
         self.assertEqual((warn, det_kw), ([], {"k": 3.0}))
-        self.assertEqual(opt, {"enable": "no", "mode": "advise", "syslog": "no"})
+        self.assertEqual(opt, {"enable": "no", "mode": "advise", "syslog": "no", "sync": "yes"})
 
 
 class ModelV2(unittest.TestCase):
@@ -469,6 +469,9 @@ class ModelV2(unittest.TestCase):
         self.seasonal_days(det, 4, spike=(3, 8))
         start = (T0 // 86400 + 1) * 86400 + 4 * 86400
         fs = []
+        for k in range(48):                                # 00:00 .. 07:50 quiet, no gap (a gap settles L3, 0.7.1)
+            ts = start + k * 600
+            det.update(ts, [], {"ts": ts, "services": {}, "far-ends": [10, 0], "saps": [4, 0], "ports-down": 0})
         for k in range(18):                                # 08:00 ... burst at an hour the switch never has one
             ts = start + 8 * 3600 + k * 600
             n = 9 if 2 <= k <= 6 else 0
@@ -658,3 +661,92 @@ class M4Rare(unittest.TestCase):
         off = svc_detector.Detector(**det_kw)
         off.update(1000, [], {"ts": 1000, "far-ends": [1, 0]})
         self.assertEqual(off.rare.count, 0, "m4 = no: M4 not fed")
+
+
+class V071(unittest.TestCase):
+    """0.7.1: settle after a data gap, open faults kept across restart / takeover, VC state copy."""
+    FE = ("far_end", {"far-end": "9.9.9.9", "reason": "far-end-unreachable", "service-ids": [101]})
+    FE2 = ("far_end", {"far-end": "9.9.9.10", "reason": "far-end-unreachable", "service-ids": [102]})
+
+    def test_gap_settles_l3_then_alerts_again(self):
+        det = Detector(warmup=10)
+        run(det, [(i, [], None) for i in range(20)])
+        # takeover: 3 periods without data, then the outage-like first samples
+        fs = run(det, [(23 + i, [], summ(23 + i, **{"far-ends": [4, 3]})) for i in range(5)])
+        self.assertFalse(kinds(fs, "rate-high"), "first samples after a gap do not alert")
+        self.assertLess(det.rates["far-ends-down"].mean, 0.5, "and are not learned")
+        self.assertAlmostEqual(det.period, P, msg="the gap is not a period sample")
+        fs = run(det, [(28 + i, [], None) for i in range(10)])
+        fs = run(det, [(38 + i, [], summ(38 + i, **{"far-ends": [4, 3]})) for i in range(3)])
+        self.assertEqual(len(kinds(fs, "rate-high")), 1, "after settling, L3 alerts as before")
+
+    def test_saved_faults_not_announced_again_and_stale_ones_closed(self):
+        det = Detector(warmup=1000)
+        run(det, [(0, [self.FE, self.FE2], None), (1, [], None)])
+        blob = svc_detector.state_blob(det)
+        saved = json.loads(svc_detector.zlib.decompress(blob).decode())
+        self.assertEqual(sorted(saved["faults"]), sorted(det.faults))
+        new = Detector(warmup=1000)            # the new master after a takeover
+        self.assertEqual(new.load_faults(saved["faults"]), 2)
+        fs = run(new, [(10, [self.FE], None)])  # svcCmm on the new master writes the faults it sees: only 9.9.9.9
+        self.assertFalse(kinds(fs, "fault"), "known fault, same reason: not announced again")
+        fs = run(new, [(11 + i, [], None) for i in range(5)])
+        closed = kinds(fs, "fault-closed")
+        self.assertEqual([f["object"] for f in closed], [svc_detector.obj_id(*self.FE2)], "not reported again: closed")
+        self.assertEqual(list(new.faults), [svc_detector.obj_id(*self.FE)])
+        fe_new = ("far_end", {"far-end": "9.9.9.9", "reason": "far-end-removed", "service-ids": [101]})
+        fs = run(new, [(20, [fe_new], None)])
+        self.assertEqual(len(kinds(fs, "fault")), 1, "a reason change is still announced")
+
+    def test_state_file_keeps_faults_and_loads_old_format(self):
+        det = Detector(warmup=5)
+        run(det, [(0, [self.FE], None)])
+        path = os.path.join(tempfile.mkdtemp(), "state.json")
+        svc_detector.save_state(det, path)
+        st = svc_detector.load_state(path)
+        self.assertIn(svc_detector.obj_id(*self.FE), st["faults"])
+        self.assertEqual(st["version"], svc_detector.VERSION)
+        self.assertEqual(Detector().load_faults(None), 0, "0.7.0 state has no faults")
+
+    def test_publish_and_pull_state(self):
+        det = Detector(warmup=5)
+        run(det, [(i, [self.FE], None) for i in range(3)])
+        blob = svc_detector.state_blob(det)
+        store = {}
+        svc_detector.publish_state(blob, run=lambda cmd, data: store.update({cmd[-1]: data}))
+        self.assertIn(svc_detector.STATE_KEY, store)
+
+        def fake(cmd, timeout):
+            self.assertEqual(cmd[1:3], ["-h", "127.10.1.65"])
+            if "get" in cmd:
+                return store[svc_detector.STATE_KEY] + b"\n"
+            return b"{}\n%d\n" % (T0 + 2 * P)
+        path = os.path.join(tempfile.mkdtemp(), "state.json")
+        self.assertEqual(svc_detector.find_master(T0 + 3 * P, ["127.10.1.65"], run=fake), "127.10.1.65")
+        self.assertEqual(svc_detector.pull_state("127.10.1.65", path, run=fake), T0 + 2 * P)
+        self.assertIn(svc_detector.obj_id(*self.FE), svc_detector.load_state(path)["faults"])
+        self.assertEqual(svc_detector.pull_state("127.10.1.65", path, run=fake), 0, "not newer: not rewritten")
+        self.assertIsNone(svc_detector.find_master(T0 + 30 * P, ["127.10.1.65"], run=fake), "stale records: not master")
+
+    def test_peers_and_no_answer(self):
+        self.assertEqual(svc_detector.peer_addrs(local=set()), [], "standalone / simulator without mcipc: no sync")
+        peers = svc_detector.peer_addrs(local={"127.10.1.65", "127.10.1.1"})
+        self.assertNotIn("127.10.1.65", peers)
+        self.assertIn("127.10.2.65", peers)
+
+        def dead(cmd, timeout):
+            raise svc_detector.subprocess.TimeoutExpired(cmd, timeout)
+        self.assertEqual(svc_detector.newest_summary("127.10.2.65", run=dead), 0)
+        self.assertEqual(svc_detector.pull_state("127.10.2.65", "/nonexistent/x", run=dead), 0)
+
+    def test_new_config_keys(self):
+        fh = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
+        fh.write("settle_samples = 0\nconfirm_samples = 3\nsave_min = 5\nsync = no\n")
+        fh.close()
+        kw, warn = svc_detector.load_config(fh.name)
+        os.unlink(fh.name)
+        det_kw, opt = svc_detector.split_options(kw)
+        self.assertEqual(warn, [])
+        self.assertEqual(opt["sync"], "no")
+        d = Detector(**det_kw)
+        self.assertEqual((d.settle_samples, d.confirm_samples, d.save_min), (0, 3, 5))

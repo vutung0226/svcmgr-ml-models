@@ -6,6 +6,8 @@ usage:
   svc_insights.py findings             open faults with reason + action, flapping objects, rate alerts
   svc_insights.py object <id>          one object, e.g. "far-end 20.20.20.2", "service 102", "port 1/1/3"
   svc_insights.py recent               the last findings (opened / closed / flapping / rate)
+  svc_insights.py traffic [<object>]   S4: traffic alerts per service / far end (silent, step, one-way, errors)
+  svc_insights.py errors               S3: svcCmm error codes of the last 24 h (count this hour / normal)
   --dut IP                             read a lab DUT through svc-telemetry-tests (default: local redis-cli)
   --json                               raw JSON
 Stdlib only.
@@ -55,6 +57,13 @@ def show_summary(h, now):
     if st.get("seasonal-alerts"):
         print("  seasonal    : %s above what is normal at this time" % ", ".join(st["seasonal-alerts"]))
     print("  rate alerts : %s" % (", ".join(st.get("rate-alerts") or []) or "none"))
+    if "traffic-objects" in st:
+        print("  traffic     : %d alerts, %d objects with counters%s" % (
+            st.get("traffic-alerts", 0), st.get("traffic-objects", 0),
+            "" if st.get("traffic-ts") else " (no svc_traffic sample yet: stats enabled on no service?)"))
+        bursts = [e["code"] for e in h.get("errors", []) if e.get("burst")]
+        print("  svcCmm errors: %d codes in 24 h%s" % (len(h.get("errors", [])),
+                                                       (", burst: " + ", ".join(bursts)) if bursts else ""))
     if st.get("learning"):
         print("  baseline    : learning (rate alerts start after the warm-up)")
     print("\n  %-15s %6s %8s  %s" % ("Series", "Now", "Normal", "Alert"))
@@ -118,9 +127,50 @@ def show_recent(h):
                                          r.get("object", "")[:26], r.get("reason", ""), st, extra))
 
 
+def pps(v):
+    if v is None:
+        return "-"
+    return "%.1f K" % (v / 1000.0) if v >= 10000 else "%g" % v
+
+
+def show_traffic(h, oid, now):
+    tr = h.get("traffic", [])
+    if oid:
+        tr = [t for t in tr if t["object"] == oid]
+        if not tr:
+            print("%s: no traffic alert" % oid)
+        for t in tr:
+            print("%s: %s (%s)" % (oid, t["insight"], t["reason"]))
+            print("  start / duration: %s / %s" % (time.strftime("%m-%d %H:%M", time.localtime(t["since"])),
+                                                   ago(t["since"], now)))
+            print("  now / normal    : %s pps / %s pps (%s baseline)" % (pps(t.get("now")), pps(t.get("normal")),
+                                                                       t.get("baseline", "-")))
+            print("  evidence        : %s pps (last samples)" % " ".join(pps(v) for v in t.get("evidence", [])))
+            print("  action          : %s" % t.get("action"))
+        return
+    print("Traffic alerts (%d)" % len(tr))
+    print("  %-24s %-16s %-11s %10s %10s  %s" % ("Object", "Insight", "Reason", "Now pps", "Normal", "Since"))
+    for t in tr:
+        print("  %-24s %-16s %-11s %10s %10s  %s" % (t["object"][:24], t["insight"], t["reason"], pps(t.get("now")),
+                                                    pps(t.get("normal")), ago(t["since"], now)))
+
+
+def show_errors(h, now):
+    er = h.get("errors", [])
+    print("svcCmm errors, last 24 h (%d codes)" % len(er))
+    print("  %-34s %6s %7s %7s %-9s %s" % ("Code", "Hour", "Normal", "Total", "Last", "Detail"))
+    for e in er:
+        print("  %-34s %6s %7s %7s %-9s %s%s" % (e["code"][:34], e["hour"], e["normal"], e["total"], ago(e["last"], now),
+                                               e.get("detail", "")[:50], "  BURST" if e.get("burst") else ""))
+    for e in er:
+        if e.get("burst"):
+            print("  %s: %s" % (e["code"], e.get("action")))
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", nargs="?", default="summary", choices=("summary", "findings", "object", "recent"))
+    ap.add_argument("what", nargs="?", default="summary", choices=("summary", "findings", "object", "recent",
+                                                                  "traffic", "errors"))
     ap.add_argument("obj", nargs="*")
     ap.add_argument("--dut")
     ap.add_argument("--json", action="store_true")
@@ -139,6 +189,10 @@ def main():
         show_findings(h, now)
     elif a.what == "object":
         show_object(h, " ".join(a.obj), now)
+    elif a.what == "traffic":
+        show_traffic(h, " ".join(a.obj), now)
+    elif a.what == "errors":
+        show_errors(h, now)
     else:
         show_recent(h)
     return 0

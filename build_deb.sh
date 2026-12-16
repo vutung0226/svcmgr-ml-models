@@ -9,7 +9,7 @@ AOS_DEP=${AOS_DEP:-}
 W=$(mktemp -d); chmod 755 $W
 mkdir -p $W/DEBIAN $W/var/svc-insights $W/etc/svc-insights
 cp $D/pkg/DEBIAN/control $D/pkg/DEBIAN/postinst $D/pkg/DEBIAN/prerm $D/pkg/DEBIAN/postrm $W/DEBIAN/
-cp $D/svc_detector.py $D/svc_models.py $D/svc_insights.py $W/var/svc-insights/
+cp $D/svc_detector.py $D/svc_models.py $D/svc_traffic.py $D/svc_insights.py $W/var/svc-insights/
 cp $D/pkg/etc/svc-insights.sh $D/pkg/etc/svc-insights.conf $W/etc/svc-insights/
 chmod 755 $W/DEBIAN/postinst $W/DEBIAN/prerm $W/DEBIAN/postrm $W/etc/svc-insights/svc-insights.sh
 [ -n "$AOS_DEP" ] && sed -i "s/^Depends: aos-base (>= [^)]*)/Depends: aos-base (>= $AOS_DEP)/" $W/DEBIAN/control

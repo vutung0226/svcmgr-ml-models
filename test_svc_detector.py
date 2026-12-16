@@ -175,7 +175,7 @@ class Output(unittest.TestCase):
         self.assertEqual(sn["status"]["health"], "warning")
         self.assertEqual(sn["faults"][0]["object"], "far-end 20.20.20.2", "warning first")
         self.assertIn("routing", sn["faults"][0]["action"])
-        self.assertEqual(set(sn), {"status", "faults", "flapping", "rates", "recent", "baseline"})
+        self.assertEqual(set(sn), {"status", "faults", "flapping", "rates", "recent", "baseline", "traffic", "errors"})
         run(det, [(3, [("global", {"spb-admin-down": 1})], None)])
         self.assertEqual(det.snapshot()["status"]["health"], "critical")
         self.assertEqual(det.snapshot()["recent"][0]["finding"], "fault", "newest first")
@@ -557,6 +557,248 @@ class ModelV2Occupancy(unittest.TestCase):
         q = svc_detector.svc_models.Profile.load(json.loads(json.dumps(p.dump())))
         self.assertEqual(q.occ, p.occ)
 
+
+
+class V073(unittest.TestCase):
+    """0.7.3: show from the AOS CLI (/vroot, no redis-cli): minimal RESP client."""
+    def test_resp_hgetall_fallback(self):
+        import socket, threading
+        srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)
+        port = srv.getsockname()[1]
+        body = json.dumps({"health": "ok"})
+        reply = ("*2\r\n$6\r\nstatus\r\n$%d\r\n%s\r\n" % (len(body), body)).encode()
+
+        def serve():
+            c, _ = srv.accept(); c.recv(1000); c.sendall(reply); c.close()
+        threading.Thread(target=serve, daemon=True).start()
+        orig = svc_detector.resp
+        svc_detector.resp = lambda args: orig(args, port=port, timeout=2)
+
+        def no_cli(cmd, timeout):
+            raise FileNotFoundError("redis-cli")
+        try:
+            self.assertEqual(svc_detector.read_insights(run=no_cli), {"status": {"health": "ok"}})
+        finally:
+            svc_detector.resp = orig
+            srv.close()
+
+
+import svc_traffic  # noqa: E402
+
+T0 = 1796515200          # Mon 2026-12-07 00:00 UTC
+
+
+def trec(ts, sid=101, rx=150, tx=150, err=0, period=300, **kw):
+    r = {"ts": ts, "service-id": sid, "rx-pkts": rx * period, "tx-pkts": tx * period, "err-pkts": err,
+         "period": period}
+    r.update(kw)
+    return r
+
+
+class V080Traffic(unittest.TestCase):
+    """S4: silent service, traffic step, one-way, errors high (svc_traffic.Traffic through the Detector)."""
+
+    def learned(self, days=3, **kw):
+        det = Detector(warmup=5, **kw)
+        ts = T0
+        for i in range(int(days * 288)):
+            det.update_traffic(ts, [trec(ts)])
+            ts += 300
+        return det, ts
+
+    def kinds(self, out):
+        return [(f["finding"], f.get("reason")) for f in out]
+
+    def test_silent_after_3_samples_and_resume(self):
+        det, ts = self.learned()
+        got = []
+        for i in range(3):
+            got += det.update_traffic(ts, [trec(ts, rx=0, tx=0)])
+            ts += 300
+        self.assertEqual(self.kinds(got), [("silent-service", "silent")])
+        self.assertEqual(got[0]["object"], "service 101")
+        self.assertAlmostEqual(got[0]["normal"], 300.0, delta=1)
+        o = det.traffic.obj["service 101"]
+        base = list(o.mean)
+        out = det.update_traffic(ts, [trec(ts)])
+        self.assertIn(("silent-service-closed", "silent"), self.kinds(out))
+        self.assertEqual(base, list(o.mean)[:], "the silent samples were not learned")
+
+    def test_no_silent_when_service_down(self):
+        det, ts = self.learned()
+        det.faults["far-end 9.9.9.9"] = {"reason": "far-end-unreachable", "kind": "far_end", "service-ids": [101],
+                                         "since": ts, "opened": ts, "action": "", "severity": "warning"}
+        got = []
+        for i in range(5):
+            got += det.update_traffic(ts, [trec(ts, rx=0, tx=0)])
+            ts += 300
+        self.assertEqual(got, [], "a service behind a down far end is down, not silent")
+
+    def test_not_ready_no_alert(self):
+        det, ts = self.learned(days=1)          # min 2 days of this hour
+        got = []
+        for i in range(5):
+            got += det.update_traffic(ts, [trec(ts, rx=0, tx=0)])
+            ts += 300
+        self.assertEqual(got, [])
+
+    def test_step_up_and_clear(self):
+        det, ts = self.learned()
+        got = []
+        for i in range(2):
+            got += det.update_traffic(ts, [trec(ts, rx=1500, tx=1500)])
+            ts += 300
+        self.assertEqual(self.kinds(got), [("traffic-step", "step-up")])
+        self.assertGreaterEqual(got[0]["factor"], 9)
+        got = []
+        for i in range(2):
+            got += det.update_traffic(ts, [trec(ts)])
+            ts += 300
+        self.assertEqual(self.kinds(got), [("traffic-step-closed", "step-up")])
+
+    def test_small_step_ignored(self):
+        det, ts = self.learned(days=3)
+        det2 = Detector(warmup=5)
+        ts2 = T0
+        for i in range(3 * 288):                # 2 pps service: 5x is only 8 pps more, below step_min
+            det2.update_traffic(ts2, [trec(ts2, rx=1, tx=1)])
+            ts2 += 300
+        got = []
+        for i in range(3):
+            got += det2.update_traffic(ts2, [trec(ts2, rx=5, tx=5)])
+            ts2 += 300
+        self.assertEqual(got, [])
+
+    def test_one_way_rx(self):
+        det, ts = self.learned()
+        got = []
+        for i in range(3):
+            got += det.update_traffic(ts, [trec(ts, rx=0, tx=150)])
+            ts += 300
+        self.assertIn(("one-way-traffic", "one-way-rx"), self.kinds(got))
+        got = det.update_traffic(ts, [trec(ts)])
+        self.assertIn(("one-way-traffic-closed", "one-way-rx"), self.kinds(got))
+
+    def test_errors_high(self):
+        det, ts = self.learned()
+        got = []
+        for i in range(2):
+            got += det.update_traffic(ts, [trec(ts, err=5000)])     # ~5 % of 90000 packets
+            ts += 300
+        self.assertIn(("traffic-errors", "errors-high"), self.kinds(got))
+        got = []
+        for i in range(3):
+            got += det.update_traffic(ts, [trec(ts)])
+            ts += 300
+        self.assertIn(("traffic-errors-closed", "errors-high"), self.kinds(got))
+
+    def test_reset_and_old_sample_ignored(self):
+        det, ts = self.learned(days=0.1)
+        n = det.traffic.obj["service 101"].n[svc_traffic.slot_of(ts)]
+        self.assertEqual(det.update_traffic(ts, [trec(ts, reset=1)]), [])
+        self.assertEqual(det.update_traffic(ts - 600, [trec(ts - 600)]), [], "older than the last sample")
+        self.assertEqual(det.traffic.obj["service 101"].n[svc_traffic.slot_of(ts)], n)
+
+    def test_weekend_falls_back_to_weekday(self):
+        det, ts = self.learned(days=3)
+        sat = T0 + 5 * 86400 + 10 * 3600        # Saturday 10:00, weekend slots empty
+        o = det.traffic.obj["service 101"]
+        self.assertEqual(det.traffic.expect(o, sat)[1], "weekday")
+
+    def test_far_end_object_and_state_roundtrip(self):
+        det, ts = self.learned(days=2.5)
+        det.update_traffic(ts, [{"ts": ts, "far-end": "10.1.1.2", "rx-pkts": 3000, "tx-pkts": 3000, "period": 300}])
+        self.assertIn("far-end 10.1.1.2", det.traffic.obj)
+        st = json.loads(json.dumps(det.models_state()))
+        d2 = Detector(warmup=5)
+        d2.load_models(st)
+        o1, o2 = det.traffic.obj["service 101"], d2.traffic.obj["service 101"]
+        self.assertEqual(list(o1.n), list(o2.n))
+        self.assertAlmostEqual(o1.mean[5], o2.mean[5], places=1)
+
+    def test_snapshot_and_size(self):
+        det = Detector(warmup=5)
+        ts = T0
+        recs = lambda t, z: [trec(t, sid=s, rx=0 if z else 150, tx=0 if z else 150) for s in range(1, 81)]
+        for i in range(3 * 288):
+            det.update_traffic(ts, recs(ts, False))
+            ts += 300
+        for i in range(3):
+            det.update_traffic(ts, recs(ts, True))
+            ts += 300
+        sn = det.snapshot()
+        self.assertEqual(len(sn["traffic"]), svc_detector.MAX_TRAFFIC)
+        self.assertEqual(sn["status"]["traffic-alerts"], 80)
+        self.assertEqual(sn["status"]["health"], "warning")
+        self.assertLess(len(json.dumps(sn["traffic"])), 20000)
+        per_obj = len(json.dumps(det.traffic.obj["service 1"].dump()))
+        self.assertLess(per_obj, 1200)
+
+    def test_s4_off(self):
+        det = Detector(warmup=5, s4=False)
+        self.assertEqual(det.update_traffic(T0, [trec(T0)]), [])
+        self.assertEqual(det.traffic.obj, {})
+
+
+class V080Errors(unittest.TestCase):
+    """S3: new error code after the first day, error burst over the hourly baseline."""
+
+    def erec(self, ts, code="grm-connect-retry", count=1, **kw):
+        r = {"ts": ts, "code": code, "count": count, "detail": "smgrGrmReconnect retry"}
+        r.update(kw)
+        return r
+
+    def test_new_code_only_after_learning(self):
+        det = Detector(warmup=5)
+        out = det.update_errors([self.erec(T0)])
+        self.assertEqual(out, [], "first day: codes are learned quietly")
+        out = det.update_errors([self.erec(T0 + 90000, code="smgrFoo@123", object="service 5")])
+        self.assertEqual([f["finding"] for f in out], ["error-new"])
+        self.assertEqual(out[0]["reason"], "smgrFoo@123")
+        self.assertIn("service-manager team", out[0]["advice"])
+
+    def test_burst_and_normal(self):
+        det = Detector(warmup=5)
+        recs = [self.erec(T0 + h * 3600 + 60) for h in range(30)]       # 1 per hour for 30 h
+        self.assertEqual(det.update_errors(recs), [])
+        t = T0 + 30 * 3600 + 60
+        out = det.update_errors([self.erec(t + i, count=2) for i in range(5)])   # 10 in one hour
+        self.assertEqual([f["finding"] for f in out], ["error-burst"])
+        self.assertEqual(out[0]["now"], 6, "raised at the first count over the limit (mean 1 -> limit 3.5, min 5)")
+        self.assertIn("Global Route Manager", out[0]["advice"])
+        out = det.update(t + 3600, [], None)              # next hour: the hourly roll clears the burst
+        self.assertIn("error-normal", [f["finding"] for f in out])
+
+    def test_old_records_skipped_and_state(self):
+        det = Detector(warmup=5)
+        det.update_errors([self.erec(T0 + 100)])
+        self.assertEqual(det.update_errors([self.erec(T0 + 50)]), [])
+        self.assertEqual(det.errors.codes["grm-connect-retry"].total, 1)
+        st = json.loads(json.dumps(det.models_state()))
+        d2 = Detector(warmup=5)
+        d2.load_models(st)
+        self.assertEqual(d2.errors.codes["grm-connect-retry"].total, 1)
+        sn = det.snapshot()
+        self.assertEqual(sn["errors"][0]["code"], "grm-connect-retry")
+
+    def test_config_switches(self):
+        fh = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
+        fh.write("s3 = no\ns4 = yes\ntraffic_step_x = 3\nerr_min = 8\n")
+        fh.close()
+        kw, warn = svc_detector.load_config(fh.name)
+        os.unlink(fh.name)
+        det_kw, opt = svc_detector.split_options(kw)
+        self.assertEqual(warn, [])
+        d = Detector(**det_kw)
+        self.assertEqual((d.s3, d.s4, d.traffic.step_x, d.errors.err_min), (False, True, 3.0, 8))
+
+    def test_replay_dump_with_traffic_and_errors(self):
+        data = {"summary": [{"ts": T0}], "traffic": [trec(T0 + 300 * i) for i in range(5)],
+                "error": [self.erec(T0)]}
+        det = Detector(warmup=5)
+        svc_detector.run_s34(det, data["traffic"], data["error"], lambda f: None)
+        self.assertEqual(det.traffic_ts, T0 + 1200)
+        self.assertEqual(det.errors.codes["grm-connect-retry"].total, 1)
 
 if __name__ == "__main__":
     unittest.main()

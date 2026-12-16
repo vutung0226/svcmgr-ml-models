@@ -6,6 +6,8 @@ Reads the svcCmm records in Redis (svc_ts_far_end / service / port / global / su
   layer 2  flap score   per root-cause object: score = score * 2^(-dt/H) + changes, raise >= RAISE, clear < CLEAR
   layer 3  event rate   EWMA baseline (the only learned model) of 5 per-switch series from the summary
   models   M1 per-object profile, M2 seasonal count baseline, M4 rare switch pattern (0.6.5, svc_models)
+  0.8.0    S4 traffic per service / far end (HASH svc_traffic, every 300 s) and S3 svcCmm errors (ZSET svc_ts_error),
+           svc_traffic.py: silent service, traffic step, one-way traffic, errors high; new error, error burst
 
 Design: docs/svc_telemetry_ml_model.md. Stdlib only, Python 3.5+. The core (Detector.update) takes one
 sample's records and returns findings, so it can be plugged into a shared Insights engine later.
@@ -38,6 +40,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import svc_models  # noqa: E402
+import svc_traffic  # noqa: E402
 
 KEYS = ("global", "far_end", "service", "port")
 ADVICE = {
@@ -63,17 +66,22 @@ ADVICE = {
     "l2gre-vrf-not-ready": "check the L2GRE tunnel VRF; all L2GRE services are affected",
     "spb-admin-down": "enable ISIS-SPB; all SPB services are affected",
     "flapping": "find the unstable part: far-end route / underlay, access link, or a config being changed",
+    "error": "see the error code",
     "rate-high": "look at the open faults first; many objects at once point to a shared cause (uplink, core, a peer switch)",
 }
 GLOBAL_FLAGS = ("vxlan-source-ip-missing", "l2gre-source-ip-missing", "vxlan-vrf-not-ready", "l2gre-vrf-not-ready",
                 "spb-admin-down")
 SERIES = ("far-ends-down", "saps-down", "ports-down", "services-down", "flap-events")
-VERSION = "0.7.2"
+VERSION = "0.8.0"
 BULK_MIN = 5              # recent: 5+ findings of the same kind in one sample -> one grouped entry
 INSIGHTS_KEY = "svc_insights"
 MAX_FAULTS = 100          # Redis budget (round 8): svc_insights hash about 50 KB at most
 MAX_RECENT = 30
 SEV_RANK = {"info": 0, "warning": 1, "critical": 2}
+MAX_TRAFFIC = 50          # 0.8.0: traffic alerts in svc_insights (~200 B each)
+MAX_ERRORS = 32           # 0.8.0: error codes seen in the last 24 h (~200 B each)
+TRAFFIC_KEY = "svc_traffic"   # HASH, one field per object, overwritten every sample (S4)
+ERROR_KEY = "svc_ts_error"    # ZSET, written when svcCmm reports an error (S3)
 
 
 def obj_id(kind, r):
@@ -112,7 +120,8 @@ class Detector(object):
     def __init__(self, raise_at=4.0, clear_at=1.0, half_life_min=1800, alpha=0.05, k=2.5, min_excess=2.5,
                  n_above=2, warmup=None, models=True, m2_n_above=3, m2_min_excess=6.0,
                  m4=True, m4_k=10, m4_n=15, m4_q=0.995, m2_alerts=False, min_excess_frac=0.05,
-                 settle_samples=10, confirm_samples=5, save_min=15):
+                 settle_samples=10, confirm_samples=5, save_min=15, s3=True, s4=True,
+                 traffic_silent_min=10.0, traffic_step_x=4.0, traffic_step_min=50.0, err_min=5):
         self.raise_at, self.clear_at, self.half_life_min = raise_at, clear_at, half_life_min
         self.alpha, self.k, self.min_excess, self.n_above, self.warmup = alpha, k, min_excess, n_above, warmup
         # M2 has its own persistence and minimum excess (0.6.4, tuned on held-out customers: 2 samples / 2.5 gave
@@ -151,6 +160,13 @@ class Detector(object):
         self.m4_on, self.m4_k, self.m4_n, self.m4_q = m4, m4_k, m4_n, m4_q
         self.rare = svc_models.RarePattern(k=m4_k, n=m4_n, q=m4_q)
         self.changes10 = []       # (far-end changes, port / service changes) of the last 10 samples
+        # 0.8.0: S4 traffic trend per service / far end, S3 svcCmm errors (svc_traffic.py)
+        self.s3, self.s4 = s3, s4
+        self.traffic = svc_traffic.Traffic(silent_min=traffic_silent_min, step_x=traffic_step_x,
+                                           step_min=traffic_step_min)
+        self.errors = svc_traffic.Errors(err_min=err_min)
+        self.traffic_ts = 0       # ts of the last svc_traffic sample used
+        self.error_ts = 0         # ts of the last svc_ts_error record used
 
     # ---------------------------------------------------------------------------------------------------
     def half_life(self):
@@ -257,6 +273,76 @@ class Detector(object):
                         out += self._seasonal(ts, s, x[s], exp)
                 if self.models and self.m4_on:
                     out += self._rare(ts, x, ch_fe, ch_po)
+        if self.s3 and not self.replaying:
+            out += self._error_findings(ts, self.errors.tick(ts))
+        if not self.replaying:
+            self.recent = (self.recent + compact(out))[-MAX_RECENT:]
+        return out
+
+    # ------------------------------------------------------------------------------------------ 0.8.0 S4 / S3
+    TRAFFIC_FINDING = {"silent": ("silent-service", "warning"), "step-up": ("traffic-step", "warning"),
+                       "step-down": ("traffic-step", "warning"), "one-way-rx": ("one-way-traffic", "warning"),
+                       "one-way-tx": ("one-way-traffic", "warning"), "errors-high": ("traffic-errors", "warning")}
+
+    def down_objects(self):
+        """Objects that are down now (open faults and the services behind them): no silent / one-way alert for them."""
+        down = set(self.faults)
+        for f in self.faults.values():
+            for i in f.get("service-ids") or []:
+                down.add("service %s" % i)
+        return down
+
+    def update_traffic(self, ts, recs):
+        """One svc_traffic sample (all records of one ts). Returns findings."""
+        out = []
+        if not self.s4 or ts <= self.traffic_ts:
+            return out
+        self.traffic_ts = ts
+        down = self.down_objects()
+        for r in recs:
+            oid = svc_traffic.traffic_oid(r)
+            for name, opened, info in self.traffic.step(ts, r, down=oid in down):
+                kind, sev = self.TRAFFIC_FINDING[name]
+                extra = dict((k, v) for k, v in info.items() if k not in ("object", "evidence", "since"))
+                if opened:
+                    out.append(self._f(ts, kind, oid, name, svc_traffic.TRAFFIC_ADVICE[name], sev=sev,
+                                       old_status="normal", new_status=name, **extra))
+                else:
+                    out.append(self._f(ts, kind + "-closed", oid, name, "traffic back to normal",
+                                       since=info.get("since"), old_status=name, new_status="normal", **extra))
+        self.traffic.cleanup(ts)
+        if not self.replaying:
+            self.recent = (self.recent + compact(out))[-MAX_RECENT:]
+        return out
+
+    def _error_findings(self, ts, evs):
+        out = []
+        for name, opened, info in evs:
+            code = info.get("code", "")
+            adv = svc_traffic.error_advice(code, info.get("detail") or (self.errors.codes[code].detail
+                                                                         if code in self.errors.codes else ""))
+            extra = dict((k, v) for k, v in info.items() if k != "code")
+            if name == "error-normal":
+                out.append(self._f(ts, name, "svcCmm", code, "error count back to normal", old_status="burst",
+                                   new_status="normal", **extra))
+            else:
+                out.append(self._f(ts, name, "svcCmm", code, adv, sev="warning",
+                                   old_status="unseen" if name == "error-new" else "normal",
+                                   new_status="new" if name == "error-new" else "burst", **extra))
+        return out
+
+    def update_errors(self, recs):
+        """svc_ts_error records newer than the last one used. Returns findings."""
+        out = []
+        if not self.s3:
+            return out
+        for r in sorted(recs, key=lambda r: r.get("ts", 0)):
+            ts = int(r.get("ts", 0))
+            if ts <= self.error_ts:
+                continue
+            out += self._error_findings(ts, self.errors.add(ts, r))
+        if recs:
+            self.error_ts = max([self.error_ts] + [int(r.get("ts", 0)) for r in recs])
         if not self.replaying:
             self.recent = (self.recent + compact(out))[-MAX_RECENT:]
         return out
@@ -369,7 +455,7 @@ class Detector(object):
 
     def models_state(self):
         return {"profiles": self.profiles.dump(), "seasonal": self.seasonal.dump(), "start": self.learn_start,
-                "rare": self.rare.dump()}
+                "rare": self.rare.dump(), "traffic": self.traffic.dump(), "errors": self.errors.dump()}
 
     def load_models(self, st):
         if isinstance(st, dict):
@@ -379,6 +465,8 @@ class Detector(object):
                 self.rare.load(st["rare"])
             if st.get("start"):
                 self.learn_start = int(st["start"])
+            self.traffic.load(st.get("traffic"))
+            self.errors.load(st.get("errors"))
 
     MAX_SAVED_FAULTS = 5000
 
@@ -474,6 +562,9 @@ class Detector(object):
                 "m2_n_above": self.m2_n_above, "m2_min_excess": self.m2_min_excess,
                 "min_excess_frac": self.min_excess_frac, "m4": self.m4_on, "m4_k": self.m4_k, "m4_n": self.m4_n, "m4_q": self.m4_q, "m2_alerts": self.m2_alerts,
                 "settle_samples": self.settle_samples, "confirm_samples": self.confirm_samples, "save_min": self.save_min,
+                "s3": self.s3, "s4": self.s4, "traffic_silent_min": self.traffic.silent_min,
+                "traffic_step_x": self.traffic.step_x, "traffic_step_min": self.traffic.step_min,
+                "err_min": self.errors.err_min,
                 "warmup": self.warmup if self.warmup is not None else "auto (1 day, %d samples)" % self.warmup_samples()}
 
 
@@ -485,7 +576,7 @@ class Detector(object):
             return "critical"
         if any(f["severity"] == "warning" or f.get("abn") for f in self.faults.values()) \
                 or any(f.alert for f in self.flaps.values()) or any(r.s_alert for r in self.rates.values()) \
-                or self.rare.alert:
+                or self.rare.alert or self.traffic.active() or any(c.alert for c in self.errors.codes.values()):
             return "warning"
         return "ok"
 
@@ -512,12 +603,29 @@ class Detector(object):
               "seasonal-alerts": sorted(n for n, r in self.rates.items() if r.s_alert),
               "profiles": len(self.profiles.p),
               "rare-pattern": {"phase": self.rare.phase(), "alert": self.rare.alert, "templates": len(self.rare.seen)},
+              "traffic-objects": len(self.traffic.obj), "traffic-alerts": len(self.traffic.active()),
+              "traffic-ts": self.traffic_ts, "error-codes": len(self.errors.codes),
               "version": VERSION}
         rates = dict((n, {"now": self.last_x.get(n, 0), "normal": round(r.mean, 2), "alert": r.alert})
                      for n, r in self.rates.items())
         base = dict((n, {"mean": r.mean, "n": r.n}) for n, r in self.rates.items())
         base["ts"] = self.last_ts
-        return {"status": st, "faults": fl, "flapping": flapping, "rates": rates,
+        tr = []
+        for oid, name, since, o in sorted(self.traffic.active(), key=lambda a: -a[2])[:MAX_TRAFFIC]:
+            exp = self.traffic.expect(o, self.traffic_ts or self.last_ts)
+            d = {"object": oid, "insight": self.TRAFFIC_FINDING[name][0], "reason": name, "since": since,
+                 "now": round(o.ev[-1], 1) if len(o.ev) else 0, "evidence": [round(v, 1) for v in o.ev],
+                 "action": svc_traffic.TRAFFIC_ADVICE[name]}
+            if exp:
+                d["normal"], d["baseline"] = round(exp[0], 1), exp[1]
+            tr.append(d)
+        now = self.last_ts or self.traffic_ts
+        er = sorted(({"code": k, "hour": c.cur, "normal": round(c.mean, 2), "total": c.total, "first": c.first,
+                      "last": c.last, "detail": c.detail, "objects": c.objects, "burst": c.alert,
+                      "action": svc_traffic.error_advice(k, c.detail)}
+                     for k, c in self.errors.codes.items() if now - c.last <= 86400),
+                    key=lambda d: -d["last"])[:MAX_ERRORS]
+        return {"status": st, "faults": fl, "flapping": flapping, "rates": rates, "traffic": tr, "errors": er,
                 "recent": [dict(f, **{"service-ids": f["service-ids"][:20]}) if f.get("service-ids") else f
                            for f in reversed(self.recent)], "baseline": base}
 
@@ -578,6 +686,10 @@ CONFIG_KEYS = {             # key: (type, min, max)
     "settle_samples": (int, 0, 100),       # after a data gap: samples without L3 / M2 / M4 alerts or learning (0.7.1)
     "confirm_samples": (int, 1, 100),      # loaded faults not reported again within this many samples are closed
     "save_min": (int, 1, 1440),            # minutes between state saves (flash + copy for the other CMMs)
+    "traffic_silent_min": (float, 0.0, 1e9),  # S4: a silent service needs this many packets/s normally
+    "traffic_step_x": (float, 1.5, 1000.0),   # S4: traffic step = this factor above / below the baseline ...
+    "traffic_step_min": (float, 0.0, 1e9),    # ... and at least this many packets/s of difference
+    "err_min": (int, 1, 100000),           # S3: an error burst needs at least this many errors in the hour
 }
 # use-case switches (Insights: enable per use case, advise or act mode, alerts as syslog)
 CONFIG_CHOICES = {
@@ -587,6 +699,8 @@ CONFIG_CHOICES = {
     "m4": ("yes", "no"),                   # M4 rare switch pattern on / off
     "m2_alerts": ("yes", "no"),            # M2 "seasonal-high" alerts (default no since 0.7.0; M2 still learns for L3)
     "sync": ("yes", "no"),                 # VC: copy the learned state from the master CMM's Redis (0.7.1)
+    "s3": ("yes", "no"),                   # S3 svcCmm error insights (0.8.0)
+    "s4": ("yes", "no"),                   # S4 traffic insights (0.8.0)
 }
 OPTION_DEFAULTS = {"enable": "yes", "mode": "advise", "syslog": "yes", "sync": "yes"}
 
@@ -596,7 +710,7 @@ def split_options(kw):
     det = dict((k, v) for k, v in kw.items() if k not in CONFIG_CHOICES)
     opt = dict(OPTION_DEFAULTS)
     opt.update(dict((k, v) for k, v in kw.items() if k in CONFIG_CHOICES))
-    for sw in ("m4", "m2_alerts"):          # model switches: go to the Detector as a bool
+    for sw in ("m4", "m2_alerts", "s3", "s4"):          # model switches: go to the Detector as a bool
         if sw in opt:
             det[sw] = opt.pop(sw) == "yes"
     return det, opt
@@ -647,7 +761,9 @@ def load_config(path):
 SYSLOG_LEVEL = {"critical": "crit", "warning": "warning", "info": "info"}
 SYSLOG_KINDS = ("fault", "fault-closed", "flapping", "flapping-closed", "rate-high", "rate-normal",
                 "abnormal", "abnormal-closed", "chronic", "seasonal-high", "seasonal-normal",
-                "rare-pattern", "rare-pattern-normal")
+                "rare-pattern", "rare-pattern-normal", "silent-service", "silent-service-closed", "traffic-step",
+                "traffic-step-closed", "one-way-traffic", "one-way-traffic-closed", "traffic-errors",
+                "traffic-errors-closed", "error-new", "error-burst", "error-normal")
 
 
 def syslog_line(f):
@@ -860,8 +976,45 @@ def publish(snap, run=subprocess.check_output):
     return sum(len(a) for a in args[3:])
 
 
+def resp(args, host="127.0.0.1", port=6379, timeout=REDIS_TIMEOUT):
+    """Minimal Redis client (RESP over TCP), for the AOS CLI context: the CLI runs in /vroot where redis-cli is
+    missing. Returns str / int / None / list (nested lists for arrays)."""
+    s = socket.create_connection((host, port), timeout)
+    try:
+        s.sendall(("*%d\r\n" % len(args) + "".join("$%d\r\n%s\r\n" % (len(a.encode()), a) for a in args)).encode())
+        f = s.makefile("rb")
+
+        def read():
+            line = f.readline()
+            if not line:
+                raise OSError("redis: connection closed")
+            t, v = line[:1], line[1:-2]
+            if t == b"+":
+                return v.decode()
+            if t == b"-":
+                raise OSError("redis: " + v.decode())
+            if t == b":":
+                return int(v)
+            if t == b"$":
+                n = int(v)
+                if n < 0:
+                    return None
+                d = f.read(n + 2)
+                return d[:-2].decode()
+            if t == b"*":
+                n = int(v)
+                return None if n < 0 else [read() for _ in range(n)]
+            raise OSError("redis: bad reply %r" % line[:40])
+        return read()
+    finally:
+        s.close()
+
+
 def read_insights(run=subprocess.check_output):
-    out = run(["redis-cli", "--raw", "hgetall", INSIGHTS_KEY], timeout=REDIS_TIMEOUT).decode().splitlines()
+    try:
+        out = run(["redis-cli", "--raw", "hgetall", INSIGHTS_KEY], timeout=REDIS_TIMEOUT).decode().splitlines()
+    except (FileNotFoundError, PermissionError):     # AOS CLI (/vroot): no redis-cli, talk RESP directly
+        out = resp(["HGETALL", INSIGHTS_KEY]) or []
     return dict((out[i], json.loads(out[i + 1])) for i in range(0, len(out) - 1, 2))
 
 
@@ -887,11 +1040,58 @@ def run_samples(det, samples, emit):
     return time.process_time() - t0
 
 
+def traffic_samples(recs):
+    """svc_traffic records -> [(ts, [records])] in ts order (a live read is one sample; a dump may hold many)."""
+    by = {}
+    for r in recs:
+        by.setdefault(int(r.get("ts", 0)), []).append(r)
+    return sorted(by.items())
+
+
+def run_s34(det, traffic, errors, emit):
+    """0.8.0: errors first (they carry their own ts), then each traffic sample not used yet."""
+    for f in det.update_errors(errors or []):
+        emit(f)
+    for ts, recs in traffic_samples(traffic or []):
+        for f in det.update_traffic(ts, recs):
+            emit(f)
+
+
+def fetch_s34(src, det):
+    """(traffic records, error records) from Redis; missing keys / old svcCmm give empty lists."""
+    tr, er = [], []
+    try:
+        if det.s4:
+            tr = [r for r in src.fetch_hash(TRAFFIC_KEY) if int(r.get("ts", 0)) > det.traffic_ts]
+        if det.s3:
+            er = src.fetch(ERROR_KEY, det.error_ts)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
+        pass
+    return tr, er
+
+
+def json_lines(text):
+    out = []
+    for l in text.splitlines():
+        l = l.strip()
+        if l.startswith("{"):
+            try:
+                out.append(json.loads(l))
+            except ValueError:
+                pass
+    return out
+
+
 class LocalRedis(object):
     def fetch(self, key, since):
         out = subprocess.check_output(["redis-cli", "--raw", "zrangebyscore", key, "(%d" % since, "+inf"],
                                       timeout=REDIS_TIMEOUT)
-        return [json.loads(l) for l in out.decode().splitlines() if l.startswith("{")]
+        return json_lines(out.decode())
+
+    def fetch_hash(self, key):
+        """Values of a hash of JSON records (svc_traffic: one field per object, overwritten each sample)."""
+        out = subprocess.check_output(["redis-cli", "--raw", "hvals", key], timeout=REDIS_TIMEOUT)
+        return json_lines(out.decode())
 
     def now(self):
         return int(time.time())
@@ -907,6 +1107,9 @@ class DutRedis(object):
 
     def fetch(self, key, since):
         return self.d.records(key, since + 1)
+
+    def fetch_hash(self, key):
+        return json_lines(self.d.root("redis-cli --raw hvals %s" % key))
 
     def now(self):
         return self.d.now()
@@ -938,14 +1141,19 @@ def main():
     emit = lambda f: out(json.dumps(f))
     if a.cmd == "replay":
         det = Detector(warmup=a.warmup)
-        samples = group_samples(json.load(open(a.dump)))
+        data = json.load(open(a.dump))
+        samples = group_samples(data)
         cpu = run_samples(det, samples, emit)
+        run_s34(det, data.get("traffic"), data.get("error"), emit)
         st = det.status()
         st["cpu-ms-total"] = round(cpu * 1000, 1)
         st["cpu-ms-per-sample"] = round(cpu * 1000 / max(len(samples), 1), 3)
         print("STATUS " + json.dumps(st))
     elif a.cmd == "dump":
-        json.dump(fetch_all(DutRedis(a.dut), 0), open(a.out, "w"))
+        src = DutRedis(a.dut)
+        data = fetch_all(src, 0)
+        data["traffic"], data["error"] = src.fetch_hash(TRAFFIC_KEY), src.fetch(ERROR_KEY, 0)
+        json.dump(data, open(a.out, "w"))
     elif a.cmd == "live":
         src = DutRedis(a.dut) if a.dut else LocalRedis()
         kw = {}
@@ -1033,6 +1241,9 @@ def main():
             first = False
             buf = []
             run_samples(det, samples, lambda f: (emit(f), buf.append(f)))
+            if samples and not standby:                 # 0.8.0: S3 errors and S4 traffic (master only)
+                tr, er = fetch_s34(src, det)
+                run_s34(det, tr, er, lambda f: (emit(f), buf.append(f)))
             if use_syslog:
                 syslog_findings(buf)
             dirty = dirty or any(f.get("finding") in STATE_KINDS for f in buf)

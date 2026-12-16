@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.0 (15 Dec 2026)
+- S4 traffic per service / far end (new `svc_traffic.py`): reads the HASH `svc_traffic` (svcCmm, counters of the
+  services / SDP binds with stats enabled, every 300 s). Per object a weekday / weekend x hour-of-day baseline
+  (48 slots), learned only from normal samples. Insights: `silent-service` (no packets for 3 samples while this
+  hour normally carries >= 10 pps, object not down), `traffic-step` (>= 4x above / below and >= 50 pps, 2 samples),
+  `one-way-traffic` (rx or tx stopped, 3 samples), `traffic-errors` (CUSUM on the error ratio; svcCmm has no error
+  counter today, so it stays quiet). ~1 KB and ~7 us per object (host).
+- S3 svcCmm errors: reads the ZSET `svc_ts_error` (svcCmm: error-level logs per call site + named codes
+  grm-connect-retry, sap-duplicate). `error-new` (a code not seen in the first day), `error-burst` (count in the
+  hour above the hourly EWMA + 2.5 sqrt(mean) and >= `err_min`), `error-normal`.
+- svc_insights hash: new fields `traffic` (<= 50 alerts) and `errors` (<= 32 codes of the last 24 h); status
+  `traffic-alerts`, `traffic-objects`, `error-codes`. Show: `insights traffic [<object>]`, `insights errors`.
+- Config: `s3`, `s4` (yes/no), `traffic_silent_min`, `traffic_step_x`, `traffic_step_min`, `err_min`.
+## 0.7.3 (15 Dec 2026)
+- `insights` alias in /vroot/etc/profile (postinst; removed by prerm): the show CLI runs from the AOS CLI prompt.
+- Show CLI without redis-cli (AOS CLI /vroot): minimal RESP client on 127.0.0.1:6379.
+
 ## 0.7.2 (14 Dec 2026)
 - The master saves + publishes its state soon after an open fault changes (fault, fault-closed, abnormal,
   abnormal-closed, chronic; at most every 60 s), not only every `save_min`. HW ISSU on OS6900 VC (0.7.1): the copy

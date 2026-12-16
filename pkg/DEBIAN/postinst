@@ -10,6 +10,10 @@ chmod 755 $DIR/svc-insights.sh
 for f in /flash/*/pkg/svc-insights_*.deb; do [ -f "$f" ] && mkdir -p "$(dirname "$f")/svc-insights"; done
 # config: keep the user's file on upgrade
 [ -f $DIR/svc-insights.conf ] || cp /etc/svc-insights/svc-insights.conf $DIR/
+# show command at the AOS CLI prompt: "insights [summary|findings|object <id>|recent]" (the CLI is bash in /vroot;
+# /vroot/etc/profile is rebuilt at boot and pkgmgr runs this postinst again, so the alias is re-added every boot)
+ALIAS="alias insights='/bin/python3 /flash/svc-insights/svc_insights.py'  # svc-insights"
+[ -f /vroot/etc/profile ] && ! grep -q "# svc-insights" /vroot/etc/profile && echo "$ALIAS" >> /vroot/etc/profile
 if [ ! -x /bin/python3 ]; then
     echo "svc-insights: /bin/python3 not found, detector not started"
     exit 0

@@ -6,6 +6,7 @@ if [ "$1" != "upgrade" ]; then
     # keep findings.log for debugging; remove the code and the Redis hash
     rm -f /flash/svc-insights/svc_detector.py /flash/svc-insights/svc_models.py /flash/svc-insights/svc_insights.py /flash/svc-insights/svc-insights.sh
     rm -rf /flash/svc-insights/__pycache__
+    [ -f /vroot/etc/profile ] && sed -i "/# svc-insights$/d" /vroot/etc/profile
     timeout 5 redis-cli del svc_insights svc_insights_state > /dev/null 2>&1
 fi
 exit 0

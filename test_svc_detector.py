@@ -609,6 +609,19 @@ class V080Traffic(unittest.TestCase):
     def kinds(self, out):
         return [(f["finding"], f.get("reason")) for f in out]
 
+    def test_step_closes_in_unlearned_hour(self):
+        """HW 12-15: an open step alert stops learning; in an hour without a baseline it must still close."""
+        t = svc_traffic.Traffic(min_days=0)
+        ts = 1797400000 - 1797400000 % 3600 + 2400          # 20 min before the next hour
+        rec = lambda n: {"service-id": 1, "rx-pkts": n, "tx-pkts": n, "period": 60}
+        for i in range(10):
+            t.step(ts + 60 * i, rec(24000))
+        opened = [x for i in range(10, 14) for x in t.step(ts + 60 * i, rec(144000))]
+        self.assertEqual([x[:2] for x in opened], [("step-up", True)])
+        closed = [x for i in range(14, 30) for x in t.step(ts + 60 * i, rec(24000))]   # crosses into a new hour
+        self.assertEqual([x[:2] for x in closed], [("step-up", False)])
+        self.assertEqual(t.active(), [])
+
     def test_silent_after_3_samples_and_resume(self):
         det, ts = self.learned()
         got = []

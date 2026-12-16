@@ -120,6 +120,8 @@ class Traffic(object):
     def _open(self, o, name, ts, out, info):
         if name not in o.alert:
             o.alert[name] = {"since": ts}
+            if "normal" in info:
+                o.alert[name]["normal"] = info["normal"]
             out.append((name, True, info))
 
     def _close(self, o, name, ts, out, info):
@@ -146,6 +148,12 @@ class Traffic(object):
         tot = pk / period
         o.ev = (o.ev + array("f", [tot]))[-EVID:]
         exp = self.expect(o, ts)
+        if exp is None:
+            # an open alert keeps the baseline it was raised against: learning stops while it is open, so an
+            # hour without a learned baseline must not keep it open for ever
+            ref = [v["normal"] for k, v in o.alert.items() if "normal" in v]
+            if ref:
+                exp = (ref[0], "alert")
         info = {"object": oid, "now": round(tot, 1), "rx": round(rx / period, 1), "tx": round(tx / period, 1),
                 "evidence": [round(v, 1) for v in o.ev]}
         if exp:

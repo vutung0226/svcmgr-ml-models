@@ -3,7 +3,7 @@
 DIR=/flash/svc-insights
 mkdir -p $DIR
 chmod 755 $DIR
-cp -f /var/svc-insights/svc_detector.py /var/svc-insights/svc_models.py /var/svc-insights/svc_insights.py $DIR/
+cp -f /var/svc-insights/*.py $DIR/
 cp -f /etc/svc-insights/svc-insights.sh $DIR/
 chmod 755 $DIR/svc-insights.sh
 # pkgmgr remove needs /flash/<running dir>/pkg/svc-insights/ (like the other packages): create it next to the deb

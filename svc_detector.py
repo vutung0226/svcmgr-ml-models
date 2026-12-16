@@ -121,7 +121,8 @@ class Detector(object):
                  n_above=2, warmup=None, models=True, m2_n_above=3, m2_min_excess=6.0,
                  m4=True, m4_k=10, m4_n=15, m4_q=0.995, m2_alerts=False, min_excess_frac=0.05,
                  settle_samples=10, confirm_samples=5, save_min=15, s3=True, s4=True,
-                 traffic_silent_min=10.0, traffic_step_x=4.0, traffic_step_min=50.0, err_min=5):
+                 traffic_silent_min=10.0, traffic_step_x=4.0, traffic_step_min=50.0, err_min=5,
+                 traffic_min_days=2.0, err_learn_s=86400):
         self.raise_at, self.clear_at, self.half_life_min = raise_at, clear_at, half_life_min
         self.alpha, self.k, self.min_excess, self.n_above, self.warmup = alpha, k, min_excess, n_above, warmup
         # M2 has its own persistence and minimum excess (0.6.4, tuned on held-out customers: 2 samples / 2.5 gave
@@ -163,8 +164,8 @@ class Detector(object):
         # 0.8.0: S4 traffic trend per service / far end, S3 svcCmm errors (svc_traffic.py)
         self.s3, self.s4 = s3, s4
         self.traffic = svc_traffic.Traffic(silent_min=traffic_silent_min, step_x=traffic_step_x,
-                                           step_min=traffic_step_min)
-        self.errors = svc_traffic.Errors(err_min=err_min)
+                                           step_min=traffic_step_min, min_days=traffic_min_days)
+        self.errors = svc_traffic.Errors(err_min=err_min, learn_s=err_learn_s)
         self.traffic_ts = 0       # ts of the last svc_traffic sample used
         self.error_ts = 0         # ts of the last svc_ts_error record used
 
@@ -565,6 +566,7 @@ class Detector(object):
                 "s3": self.s3, "s4": self.s4, "traffic_silent_min": self.traffic.silent_min,
                 "traffic_step_x": self.traffic.step_x, "traffic_step_min": self.traffic.step_min,
                 "err_min": self.errors.err_min,
+                "traffic_min_days": self.traffic.min_days, "err_learn_s": self.errors.learn_s,
                 "warmup": self.warmup if self.warmup is not None else "auto (1 day, %d samples)" % self.warmup_samples()}
 
 
@@ -690,6 +692,8 @@ CONFIG_KEYS = {             # key: (type, min, max)
     "traffic_step_x": (float, 1.5, 1000.0),   # S4: traffic step = this factor above / below the baseline ...
     "traffic_step_min": (float, 0.0, 1e9),    # ... and at least this many packets/s of difference
     "err_min": (int, 1, 100000),           # S3: an error burst needs at least this many errors in the hour
+    "traffic_min_days": (float, 0.0, 30.0),   # S4: days of samples of an hour before its baseline is used (test: 0)
+    "err_learn_s": (int, 0, 30 * 86400),   # S3: seconds of learning before a new error code is reported
 }
 # use-case switches (Insights: enable per use case, advise or act mode, alerts as syslog)
 CONFIG_CHOICES = {

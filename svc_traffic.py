@@ -229,6 +229,18 @@ class Traffic(object):
             o.mean[s] += (tot - o.mean[s]) / min(o.n[s], max(3, int(3 * 3600 / self.period)))   # ~3 days of samples
         return out
 
+    def gone(self, ts):
+        """Close the alerts of objects missing from the last 2 samples (service deleted, stats disabled):
+        svc_traffic holds every object with stats, so an object that is not there has nothing to alert on."""
+        out = []
+        if self.period <= 0:
+            return out
+        for oid, o in self.obj.items():
+            if o.alert and ts - o.last > 1.5 * self.period:
+                for name in list(o.alert):
+                    self._close(o, name, ts, out, {"object": oid, "gone": 1})
+        return out
+
     def cleanup(self, ts):
         for oid in [k for k, o in self.obj.items() if ts - o.last > DROP_AFTER]:
             del self.obj[oid]

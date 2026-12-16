@@ -609,6 +609,24 @@ class V080Traffic(unittest.TestCase):
     def kinds(self, out):
         return [(f["finding"], f.get("reason")) for f in out]
 
+    def test_alert_closed_when_object_gone(self):
+        """HW 12-16: silent service 1003 deleted -> its alert must close, not stay open for 7 days."""
+        t = svc_traffic.Traffic(min_days=0)
+        ts = 1797400000
+        rec = lambda i, n: {"service-id": i, "rx-pkts": n, "tx-pkts": n, "period": 60}
+        for i in range(10):
+            t.step(ts + 60 * i, rec(1, 2400)); t.step(ts + 60 * i, rec(2, 2400))
+        ev = [x for i in range(10, 14) for x in t.step(ts + 60 * i, rec(2, 0))]
+        self.assertEqual([x[:2] for x in ev], [("silent", True)])
+        for i in range(10, 14):
+            t.step(ts + 60 * i, rec(1, 2400))
+        self.assertEqual(t.gone(ts + 60 * 14), [])                      # missing 1 sample: keep
+        t.step(ts + 60 * 15, rec(1, 2400))
+        closed = t.gone(ts + 60 * 15)                                    # missing 2 samples: close
+        self.assertEqual([x[:2] for x in closed], [("silent", False)])
+        self.assertEqual(closed[0][2]["object"], "service 2")
+        self.assertEqual(t.active(), [])
+
     def test_step_closes_in_unlearned_hour(self):
         """HW 12-15: an open step alert stops learning; in an hour without a baseline it must still close."""
         t = svc_traffic.Traffic(min_days=0)

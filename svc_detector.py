@@ -311,6 +311,11 @@ class Detector(object):
                 else:
                     out.append(self._f(ts, kind + "-closed", oid, name, "traffic back to normal",
                                        since=info.get("since"), old_status=name, new_status="normal", **extra))
+        for name, opened, info in self.traffic.gone(ts):
+            kind = self.TRAFFIC_FINDING[name][0]
+            out.append(self._f(ts, kind + "-closed", info["object"], name,
+                               "object no longer reported (service deleted or stats disabled)",
+                               since=info.get("since"), old_status=name, new_status="gone"))
         self.traffic.cleanup(ts)
         if not self.replaying:
             self.recent = (self.recent + compact(out))[-MAX_RECENT:]

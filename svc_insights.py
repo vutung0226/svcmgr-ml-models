@@ -182,7 +182,9 @@ def main():
     if a.json:
         print(json.dumps(h if a.what == "summary" else h.get({"findings": "faults"}.get(a.what, a.what)), indent=1))
         return 0
-    now = h.get("status", {}).get("ts") or time.time()
+    st = h.get("status", {})
+    # traffic alerts open at the svc_traffic sample ts, which can be newer than the last summary sample
+    now = max(st.get("ts") or 0, st.get("traffic-ts") or 0) or time.time()
     if a.what == "summary":
         show_summary(h, now)
     elif a.what == "findings":

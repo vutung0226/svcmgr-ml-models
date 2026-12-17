@@ -12,6 +12,7 @@ Redis budget: 1 MB for svcCmm + svc-insights together (was ~7.3 MB worst case).
   16 error codes (32), 10 service ids per entry (20), the explanation for the first 5 (abnormal: 15).
 - An object no longer reported (service deleted, stats disabled) has its alerts closed after 2 samples (`gone`).
 - A traffic alert open across an hour without a learned baseline is measured against the baseline it was raised on.
+- `insights traffic`: the Since column is counted from the newest sample (summary or traffic), so an alert opened after the last summary sample no longer shows 00:00:00.
 
 ## 0.8.0 (15 Dec 2026)
 - S4 traffic per service / far end (new `svc_traffic.py`): reads the HASH `svc_traffic` (svcCmm, counters of the

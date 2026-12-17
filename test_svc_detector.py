@@ -831,6 +831,26 @@ class V080Errors(unittest.TestCase):
         self.assertEqual(det.traffic_ts, T0 + 1200)
         self.assertEqual(det.errors.codes["grm-connect-retry"].total, 1)
 
+
+class ShowSince(unittest.TestCase):
+    def test_traffic_since_after_summary_ts(self):
+        """0.9.0: a traffic alert opened after the last summary sample shows its real age, not 00:00:00."""
+        import io, contextlib
+        import svc_insights
+        h = {"status": {"ts": 1000, "traffic-ts": 1300},
+             "traffic": [{"object": "service 1003", "insight": "silent-service", "reason": "silent", "since": 1180,
+                          "now": 0, "normal": 26.7}]}
+        orig, argv = svc_insights.load, sys.argv
+        svc_insights.load = lambda dut: h
+        sys.argv = ["svc_insights.py", "traffic"]
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                svc_insights.main()
+        finally:
+            svc_insights.load, sys.argv = orig, argv
+        self.assertIn("00:02:00", buf.getvalue())
+
 if __name__ == "__main__":
     unittest.main()
 

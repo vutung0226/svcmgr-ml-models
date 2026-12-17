@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.0 (16 Dec 2026)
+Redis budget: 1 MB for svcCmm + svc-insights together (was ~7.3 MB worst case).
+- VC: no state copy in Redis any more (`svc_insights_state` + `_ts`, up to 4 MB). A standby CMM (no fresh records in
+  its own Redis for 10 min) reads the master CMM's records (`redis-cli -h 127.10.<chassis>.65/.66`) and learns from
+  them like the master, into its own state file; it only logs (no syslog, no `svc_insights`). After a takeover it
+  is already current. The old keys are deleted at start.
+- `svc_traffic` values are JSON arrays `[ts, rx-pkts, tx-pkts, rx-bytes, tx-bytes, period, reset, service-id]` or
+  `[..., reset, "far-end", bvlan]` (svcCmm round 9); the 0.8.0 JSON objects are still read.
+- `svc_insights` bounded to ~27 KB worst case: 30 faults (was 100), 15 recent (30), 20 traffic alerts (50),
+  16 error codes (32), 10 service ids per entry (20), the explanation for the first 5 (abnormal: 15).
+- An object no longer reported (service deleted, stats disabled) has its alerts closed after 2 samples (`gone`).
+- A traffic alert open across an hour without a learned baseline is measured against the baseline it was raised on.
+
 ## 0.8.0 (15 Dec 2026)
 - S4 traffic per service / far end (new `svc_traffic.py`): reads the HASH `svc_traffic` (svcCmm, counters of the
   services / SDP binds with stats enabled, every 300 s). Per object a weekday / weekend x hour-of-day baseline

@@ -981,25 +981,11 @@ class V071(unittest.TestCase):
         self.assertEqual(st["version"], svc_detector.VERSION)
         self.assertEqual(Detector().load_faults(None), 0, "0.7.0 state has no faults")
 
-    def test_publish_and_pull_state(self):
-        det = Detector(warmup=5)
-        run(det, [(i, [self.FE], None) for i in range(3)])
-        blob = svc_detector.state_blob(det)
-        store = {}
-        svc_detector.publish_state(blob, run=lambda cmd, data: store.update({cmd[-1]: data}))
-        self.assertIn(svc_detector.STATE_KEY, store)
-
+    def test_find_master(self):
         def fake(cmd, timeout):
             self.assertEqual(cmd[1:3], ["-h", "127.10.1.65"])
-            if "get" in cmd:
-                return store[cmd[-1]] + b"\n"
             return b"{}\n%d\n" % (T0 + 2 * P)
-        path = os.path.join(tempfile.mkdtemp(), "state.json")
-        self.assertEqual(svc_detector.master_state_ts("127.10.1.65", run=fake), T0 + 2 * P, "0.7.2 ts key")
         self.assertEqual(svc_detector.find_master(T0 + 3 * P, ["127.10.1.65"], run=fake), "127.10.1.65")
-        self.assertEqual(svc_detector.pull_state("127.10.1.65", path, run=fake), T0 + 2 * P)
-        self.assertIn(svc_detector.obj_id(*self.FE), svc_detector.load_state(path)["faults"])
-        self.assertEqual(svc_detector.pull_state("127.10.1.65", path, run=fake), 0, "not newer: not rewritten")
         self.assertIsNone(svc_detector.find_master(T0 + 30 * P, ["127.10.1.65"], run=fake), "stale records: not master")
 
     def test_peers_and_no_answer(self):
@@ -1011,14 +997,38 @@ class V071(unittest.TestCase):
         def dead(cmd, timeout):
             raise svc_detector.subprocess.TimeoutExpired(cmd, timeout)
         self.assertEqual(svc_detector.newest_summary("127.10.2.65", run=dead), 0)
-        self.assertEqual(svc_detector.pull_state("127.10.2.65", "/nonexistent/x", run=dead), 0)
 
-    def test_master_state_ts_no_key(self):
-        self.assertEqual(svc_detector.master_state_ts("127.10.1.65", run=lambda cmd, timeout: b"\n"), 0, "0.7.1 master")
+    def test_standby_reads_master_redis(self):
+        """0.9.0: a standby reads the records from the master's Redis (no state copy in Redis)."""
+        calls = []
+        orig = svc_detector.subprocess.check_output
+        svc_detector.subprocess.check_output = lambda cmd, timeout: calls.append(cmd) or b""
+        try:
+            svc_detector.LocalRedis("127.10.1.65").fetch("svc_ts_summary", 5)
+            svc_detector.LocalRedis().fetch_hash("svc_traffic")
+        finally:
+            svc_detector.subprocess.check_output = orig
+        self.assertEqual(calls[0][:3], ["redis-cli", "-h", "127.10.1.65"])
+        self.assertEqual(calls[1][:2], ["redis-cli", "--raw"], "own Redis: no -h")
+        self.assertFalse(hasattr(svc_detector, "STATE_KEY"), "no state copy in Redis any more")
 
-        def dead(cmd, timeout):
-            raise svc_detector.subprocess.TimeoutExpired(cmd, timeout)
-        self.assertEqual(svc_detector.master_state_ts("127.10.1.65", run=dead), 0)
+    def test_traffic_array_format(self):
+        """0.9.0 svc_traffic values are arrays; JSON objects of 0.8.0 still read."""
+        txt = ('[1797420651,144096,144096,20605728,23487648,60,0,1001]\n'
+               '[1797420651,10,12,1000,1200,60,1,"94:24:e1:58:b7:55",4010]\n'
+               '[1797420651,1,2,3,4,60,0,"10.1.1.1"]\n'
+               '{"ts":1797420651,"service-id":1003,"rx-pkts":0,"tx-pkts":0,"rx-bytes":0,"tx-bytes":0,"period":60}\n')
+        s, f, v, old = svc_detector.json_lines(txt)
+        self.assertEqual(s, {"ts": 1797420651, "rx-pkts": 144096, "tx-pkts": 144096, "rx-bytes": 20605728,
+                             "tx-bytes": 23487648, "period": 60, "service-id": 1001})
+        self.assertEqual(f["far-end"], "94:24:e1:58:b7:55")
+        self.assertEqual(f["bvlan"], 4010)
+        self.assertEqual(f["reset"], 1)
+        self.assertNotIn("bvlan", v)
+        self.assertEqual(svc_traffic.traffic_oid(s), "service 1001")
+        self.assertEqual(svc_traffic.traffic_oid(f), "far-end 94:24:e1:58:b7:55 bvlan 4010")
+        self.assertEqual(svc_traffic.traffic_oid(v), "far-end 10.1.1.1")
+        self.assertEqual(old["service-id"], 1003)
 
     def test_save_due(self):
         due = svc_detector.save_due

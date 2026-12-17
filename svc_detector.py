@@ -18,7 +18,7 @@ usage:
   svc_detector.py dump --dut IP <out.json>               save all records of a DUT (for replay)
   live --publish                                         also write the findings hash svc_insights (local redis-cli)
 
-Output key (v0.2): HASH svc_insights, bounded (at most MAX_FAULTS open faults + MAX_RECENT findings, ~50 KB):
+Output key (v0.2): HASH svc_insights, bounded (at most MAX_FAULTS open faults + MAX_RECENT findings, ~30 KB):
   status    {"ts", "health": ok|warning|critical, "samples", "period", "open-faults", "flapping", "rate-alerts",
              "learning": true while the rate baseline warms up, "version"}
   faults    [{"object", "kind", "reason", "action", "severity", "since", "service-ids"}], newest first
@@ -28,7 +28,6 @@ Output key (v0.2): HASH svc_insights, bounded (at most MAX_FAULTS open faults + 
   baseline  {"<series>": {"mean", "n"}, "ts"}: reloaded at start so a detector restart does not lose what it learned
 """
 import argparse
-import base64
 import json, zlib
 import socket
 import math
@@ -72,14 +71,15 @@ ADVICE = {
 GLOBAL_FLAGS = ("vxlan-source-ip-missing", "l2gre-source-ip-missing", "vxlan-vrf-not-ready", "l2gre-vrf-not-ready",
                 "spb-admin-down")
 SERIES = ("far-ends-down", "saps-down", "ports-down", "services-down", "flap-events")
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 BULK_MIN = 5              # recent: 5+ findings of the same kind in one sample -> one grouped entry
 INSIGHTS_KEY = "svc_insights"
-MAX_FAULTS = 100          # Redis budget (round 8): svc_insights hash about 50 KB at most
-MAX_RECENT = 30
+MAX_FAULTS = 30           # Redis budget 1 MB with svcCmm (0.9.0): svc_insights hash about 30 KB at most
+MAX_RECENT = 15
+MAX_IDS = 10              # service-ids shown per fault / finding (the count is in the record)
 SEV_RANK = {"info": 0, "warning": 1, "critical": 2}
-MAX_TRAFFIC = 50          # 0.8.0: traffic alerts in svc_insights (~200 B each)
-MAX_ERRORS = 32           # 0.8.0: error codes seen in the last 24 h (~200 B each)
+MAX_TRAFFIC = 20          # 0.8.0: traffic alerts in svc_insights (~250 B each)
+MAX_ERRORS = 16           # 0.8.0: error codes seen in the last 24 h (~250 B each)
 TRAFFIC_KEY = "svc_traffic"   # HASH, one field per object, overwritten every sample (S4)
 ERROR_KEY = "svc_ts_error"    # ZSET, written when svcCmm reports an error (S3)
 
@@ -591,11 +591,11 @@ class Detector(object):
         """Fields of the svc_insights hash (values are JSON text), bounded size."""
         faults = sorted(self.faults.items(), key=lambda kv: (-SEV_RANK.get(kv[1]["severity"], 0), -kv[1]["opened"]))
         fl = [{"object": o, "kind": f["kind"], "reason": f["reason"], "action": f["action"], "severity": f["severity"],
-               "since": f["since"], "service-ids": (f.get("service-ids") or [])[:20]} for o, f in faults[:MAX_FAULTS]]
+               "since": f["since"], "service-ids": (f.get("service-ids") or [])[:MAX_IDS]} for o, f in faults[:MAX_FAULTS]]
         for i, (d, (o, f)) in enumerate(zip(fl, faults)):
             if "score" in f:
                 d["score"] = f["score"]
-                if f.get("abn") or i < 10:          # the explanation only where it is read (size bound)
+                if i < 5 or (f.get("abn") and i < 15):          # the explanation only where it is read (size bound)
                     d["why"] = f["why"]
                 d["abnormal"] = bool(f.get("abn"))
                 if f.get("chronic"):
@@ -633,7 +633,7 @@ class Detector(object):
                      for k, c in self.errors.codes.items() if now - c.last <= 86400),
                     key=lambda d: -d["last"])[:MAX_ERRORS]
         return {"status": st, "faults": fl, "flapping": flapping, "rates": rates, "traffic": tr, "errors": er,
-                "recent": [dict(f, **{"service-ids": f["service-ids"][:20]}) if f.get("service-ids") else f
+                "recent": [dict(f, **{"service-ids": f["service-ids"][:MAX_IDS]}) if f.get("service-ids") else f
                            for f in reversed(self.recent)], "baseline": base}
 
     def load_baseline(self, base, now, max_age=86400):
@@ -707,7 +707,7 @@ CONFIG_CHOICES = {
     "syslog": ("yes", "no"),               # one syslog line per raised / cleared finding
     "m4": ("yes", "no"),                   # M4 rare switch pattern on / off
     "m2_alerts": ("yes", "no"),            # M2 "seasonal-high" alerts (default no since 0.7.0; M2 still learns for L3)
-    "sync": ("yes", "no"),                 # VC: copy the learned state from the master CMM's Redis (0.7.1)
+    "sync": ("yes", "no"),                 # VC: a CMM without records learns from the master CMM's records (0.9.0)
     "s3": ("yes", "no"),                   # S3 svcCmm error insights (0.8.0)
     "s4": ("yes", "no"),                   # S4 traffic insights (0.8.0)
 }
@@ -835,17 +835,16 @@ def blob_ts(blob):
         return -1
 
 
-# ------------------------------------------------------------------------------------------------- VC state copy
-# 0.7.1. Each CMM of a VC has its own flash and Redis; svcCmm writes svc_ts_* only on the master, so only the master's
-# detector learns. The master keeps a copy of its state in its Redis (STATE_KEY); the detector on every other CMM
-# (standby: no fresh records in its own Redis) reads it over the VC internal network (127.10.<chassis>.65/.66, Redis
-# of the telemetry-agent binds 0.0.0.0) and writes it to its own state file. After a takeover the new master loads it.
-STATE_KEY = "svc_insights_state"
-STATE_MAX = 4 << 20             # bytes of base64; a bigger state stays on flash only
-STATE_TS_KEY = STATE_KEY + "_ts"  # 0.7.2: ts of the copy, so a standby polls a few bytes and pulls only a newer state
+# ------------------------------------------------------------------------------------------------- VC standby
+# 0.9.0. Each CMM of a VC has its own flash and Redis; svcCmm writes svc_ts_* / svc_traffic only on the master. The
+# detector on every other CMM (standby: no fresh records in its own Redis) reads the master's records over the VC
+# internal network (127.10.<chassis>.65/.66) and learns from them exactly like the master, into its own state file;
+# it does not publish, so no syslog twice and nothing in its own Redis. After a takeover it is already up to date.
+# Before 0.9.0 the master copied its whole state into Redis (svc_insights_state, up to 4 MB): too big for the 1 MB
+# Redis budget of Service Manager, so the copy is gone and old copies are deleted at start.
+OLD_STATE_KEYS = ("svc_insights_state", "svc_insights_state_ts")
 REDIS_TIMEOUT = 10
-# 0.7.2: findings that change the open faults kept in the state; the master saves + publishes right after them
-# (at most every SAVE_GAP seconds) so the copy on the other CMMs is current at a takeover
+# 0.7.2: findings that change the open faults kept in the state: saved right after them (at most every SAVE_GAP s)
 STATE_KINDS = frozenset(("fault", "fault-closed", "abnormal", "abnormal-closed", "chronic"))
 SAVE_GAP = 60
 
@@ -858,30 +857,6 @@ def save_due(now, last_save, save_min, dirty):
 def redis(args, host=None, run=subprocess.check_output, timeout=REDIS_TIMEOUT):
     cmd = ["redis-cli"] + (["-h", host] if host else []) + args
     return run(cmd, timeout=timeout)
-
-
-def _redis_stdin(cmd, data):
-    subprocess.run(cmd, input=data, timeout=REDIS_TIMEOUT, stdout=subprocess.DEVNULL, check=True)
-
-
-def publish_state(blob, run=_redis_stdin):
-    """Copy of the state in the local Redis (base64, redis-cli -x reads the value from stdin) for the other CMMs."""
-    b = base64.b64encode(blob)
-    if len(b) > STATE_MAX:
-        return 0
-    run(["redis-cli", "-x", "set", STATE_KEY], b)
-    ts = blob_ts(blob)
-    if ts > 0:
-        run(["redis-cli", "-x", "set", STATE_TS_KEY], str(ts).encode())
-    return len(b)
-
-
-def master_state_ts(ip, run=subprocess.check_output):
-    """ts of the state copy in the master's Redis, 0 if none / no answer (0.7.1 master: no ts key)."""
-    try:
-        return int(redis(["--raw", "get", STATE_TS_KEY], ip, run, timeout=2).strip() or 0)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
-        return 0
 
 
 def local_addrs():
@@ -922,23 +897,6 @@ def find_master(now, peers, fresh=600, run=subprocess.check_output):
         if newest_summary(ip, run, timeout=2) >= now - fresh:
             return ip
     return None
-
-
-def pull_state(ip, path, run=subprocess.check_output):
-    """Copy the master's state to our state file if it is newer. Returns the state ts written, 0 if nothing."""
-    try:
-        b = redis(["--raw", "get", STATE_KEY], ip, run, timeout=20).strip()
-        blob = base64.b64decode(b) if b else b""
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
-        return 0
-    ts = blob_ts(blob) if blob else -1
-    if ts <= 0:
-        return 0
-    mine = load_state(path) or {}
-    if int(mine.get("ts", 0)) >= ts:
-        return 0
-    write_blob(blob, path)
-    return ts
 
 
 def load_state(path):
@@ -1079,28 +1037,55 @@ def fetch_s34(src, det):
     return tr, er
 
 
+TRAFFIC_FIELDS = ("ts", "rx-pkts", "tx-pkts", "rx-bytes", "tx-bytes", "period", "reset")
+
+
+def traffic_rec(a):
+    """0.9.0 svc_traffic value: [ts, rx-pkts, tx-pkts, rx-bytes, tx-bytes, period, reset, service-id] or
+    [..., reset, "far-end", bvlan (SPB only)] -> the record dict used before (JSON objects still accepted)."""
+    if isinstance(a, dict):
+        return a
+    r = dict(zip(TRAFFIC_FIELDS, a[:7]))
+    if r.pop("reset", 0):
+        r["reset"] = 1                           # same as the JSON object form: the key only when set
+    if len(a) > 7:
+        if isinstance(a[7], str):
+            r["far-end"] = a[7]
+            if len(a) > 8:
+                r["bvlan"] = a[8]
+        else:
+            r["service-id"] = a[7]
+    return r
+
+
 def json_lines(text):
     out = []
     for l in text.splitlines():
         l = l.strip()
-        if l.startswith("{"):
+        if l.startswith("{") or l.startswith("["):
             try:
-                out.append(json.loads(l))
+                v = json.loads(l)
             except ValueError:
-                pass
+                continue
+            out.append(traffic_rec(v) if isinstance(v, list) else v)
     return out
 
 
 class LocalRedis(object):
+    """Redis of this CMM, or (host) of the VC master's CMM for a standby (0.9.0)."""
+    def __init__(self, host=None):
+        self.host = host
+
+    def _cli(self, args):
+        return subprocess.check_output(["redis-cli"] + (["-h", self.host] if self.host else []) + args,
+                                       timeout=REDIS_TIMEOUT)
+
     def fetch(self, key, since):
-        out = subprocess.check_output(["redis-cli", "--raw", "zrangebyscore", key, "(%d" % since, "+inf"],
-                                      timeout=REDIS_TIMEOUT)
-        return json_lines(out.decode())
+        return json_lines(self._cli(["--raw", "zrangebyscore", key, "(%d" % since, "+inf"]).decode())
 
     def fetch_hash(self, key):
         """Values of a hash of JSON records (svc_traffic: one field per object, overwritten each sample)."""
-        out = subprocess.check_output(["redis-cli", "--raw", "hvals", key], timeout=REDIS_TIMEOUT)
-        return json_lines(out.decode())
+        return json_lines(self._cli(["--raw", "hvals", key]).decode())
 
     def now(self):
         return int(time.time())
@@ -1212,36 +1197,38 @@ def main():
 
         det = make_det()
         state = {"det": det}
+        standby = False                          # VC: the records are in the master CMM's Redis; we learn from them
         if a.state:
             def _stop(signum, frame):
                 try:
-                    if not standby:
-                        save_state(state["det"], a.state)
+                    save_state(state["det"], a.state)
                 finally:
                     sys.exit(0)
             signal.signal(signal.SIGTERM, _stop)
+        if a.publish:
+            try:                                 # 0.9.0: state copies of older versions (up to 4 MB) out of Redis
+                redis(["del"] + list(OLD_STATE_KEYS))
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+                pass
         last_save = time.time()
         since = src.now() - 3600 - 700          # rebuild state from the last hour (hourly repeat)
         n = 0
         first = True
-        standby = False                          # VC: another CMM writes the records; we only copy its state
-        last_local = time.time()                 # last time our own Redis had new records
-        next_sync = 0
-        master = None                            # standby: CMM whose Redis has the records (VC master)
-        copied_ts = 0                            # standby: ts of the last state seen on the master
+        cur = src                                # where the records are read: our Redis, or the master's (standby)
+        last_new = time.time()                   # last time cur had new records
+        next_find = 0
         dirty = False                            # an open fault changed since the last save
         peers = peer_addrs() if use_sync else []
         while True:
-            samples = group_samples(fetch_all(src, since))
-            if samples and standby:              # takeover: we are the master now; start from the copied state
-                standby = False
-                master = None
-                out("STATUS records in the local Redis again: active, state from " + a.state)
-                det = state["det"] = make_det(announce=False)
-                since = src.now() - 3600 - 700
-                samples = group_samples(fetch_all(src, since))
-                first = True
-                last_save = time.time()
+            if standby and newest_summary() >= src.now() - 3 * max(60, int(det.period or 60)):
+                standby = False                  # takeover: svcCmm writes into our Redis now; learned state kept
+                cur = src
+                last_new = time.time()
+                out("STATUS records in the local Redis again: active (learned as standby, no re-learning)")
+            try:
+                samples = group_samples(fetch_all(cur, since))
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
+                samples = []                     # master unreachable: found again below
             if first and len(samples) > 1:      # history: rebuild open faults and flap scores, do not learn rates
                 det.replaying = True
                 run_samples(det, samples[:-1], lambda f: None)
@@ -1249,44 +1236,38 @@ def main():
                 samples = samples[-1:]
             first = False
             buf = []
-            run_samples(det, samples, lambda f: (emit(f), buf.append(f)))
-            if samples and not standby:                 # 0.8.0: S3 errors and S4 traffic (master only)
-                tr, er = fetch_s34(src, det)
-                run_s34(det, tr, er, lambda f: (emit(f), buf.append(f)))
+            # a standby only logs (findings.log): syslog and svc_insights come from the master
+            sink = (lambda f: (emit(f), buf.append(f))) if not standby else emit
+            run_samples(det, samples, sink)
+            if samples:                          # 0.8.0: S3 errors and S4 traffic, from the same Redis
+                tr, er = fetch_s34(cur, det)
+                run_s34(det, tr, er, sink)
             if use_syslog:
                 syslog_findings(buf)
             dirty = dirty or any(f.get("finding") in STATE_KINDS for f in buf)
             if samples:
-                last_local = time.time()
+                last_new = time.time()
                 since = samples[-1][0]
                 n += len(samples)
                 out("STATUS " + json.dumps(det.status()))
-                if a.publish:
+                if a.publish and not standby:
                     publish(det.snapshot())
                 if a.state and save_due(time.time(), last_save, det.save_min, dirty):
                     dirty = False
                     try:
-                        blob = save_state(det, a.state)
-                        if use_sync and peers:
-                            publish_state(blob)
-                    except (IOError, OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+                        save_state(det, a.state)
+                    except (IOError, OSError) as e:
                         out("STATUS state not saved: %s" % e)
                     last_save = time.time()
-            elif peers and time.time() - last_local >= 600:
-                found = False
-                if master is None or time.time() >= next_sync:   # (re)find the master every save_min
-                    next_sync = time.time() + 60 * det.save_min
-                    master, found = find_master(src.now(), peers), True
-                    if master and not standby:
-                        out("STATUS standby: no new records here, %s has them (VC master); copying its state" % master)
-                        standby = True
-                if master:
-                    mts = master_state_ts(master)            # a few bytes each loop; pull only a newer state
-                    if mts > copied_ts or (found and not mts):
-                        ts = pull_state(master, a.state)
-                        copied_ts = max(copied_ts, mts, ts)
-                        if ts:
-                            out("STATUS state copied from %s (ts %d)" % (master, ts))
+            elif peers and time.time() - last_new >= 600 and time.time() >= next_find:
+                next_find = time.time() + 60 * det.save_min      # (re)find the master every save_min
+                master = find_master(src.now(), peers)
+                if master and (not standby or master != cur.host):
+                    out("STATUS standby: no new records here, %s has them (VC master); learning from its records"
+                        % master)
+                    standby, cur, first = True, LocalRedis(master), True
+                    since = min(since, src.now() - 3600 - 700)
+                    last_new = time.time()
             if a.samples and n >= a.samples:
                 break
             time.sleep(max(10, min(60, int(det.period or 60))))

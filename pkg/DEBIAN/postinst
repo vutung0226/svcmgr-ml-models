@@ -18,13 +18,7 @@ if [ ! -x /bin/python3 ]; then
     echo "svc-insights: /bin/python3 not found, detector not started"
     exit 0
 fi
-# At boot pkgmgr re-installs the package before Redis (telemetry-agent) may be up: wait for Redis in the background
-# (up to 10 min), then start. Without Redis the detector has nothing to read.
-if timeout 3 redis-cli ping > /dev/null 2>&1; then
-    $DIR/svc-insights.sh start
-else
-    echo "svc-insights: Redis not up yet, detector starts when it answers (waiting up to 10 min)"
-    (trap '' HUP; n=0; while [ $n -lt 60 ]; do timeout 3 redis-cli ping > /dev/null 2>&1 && exec $DIR/svc-insights.sh start; sleep 10; n=$((n + 1)); done;
-     /usr/bin/logger -t svc-insights "not started: Redis not running after 10 min") > /dev/null 2>&1 < /dev/null &
-fi
+# At boot pkgmgr re-installs the package, maybe before Redis (telemetry-agent) is up. 0.9.1: start the detector
+# anyway; it waits for Redis itself, however late it comes (0.9.0 gave up after 10 min).
+$DIR/svc-insights.sh start
 exit 0

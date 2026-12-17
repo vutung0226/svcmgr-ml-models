@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.1 (16 Dec 2026)
+- Redis late after a reboot: postinst and `svc-insights.sh start` start the detector even when Redis is not up;
+  the detector waits for Redis itself, however late (0.9.0 gave up after 10 min and never started; seen on HW
+  after a VC reload). One STATUS line when Redis stops answering, one when it answers again; a failed
+  `svc_insights` write no longer stops the detector; the old `svc_insights_state` keys are deleted once Redis answers.
+- `insights traffic`: the Since column is counted from the newest sample (summary or traffic), so an alert opened
+  after the last summary sample no longer shows 00:00:00.
+
 ## 0.9.0 (16 Dec 2026)
 Redis budget: 1 MB for svcCmm + svc-insights together (was ~7.3 MB worst case).
 - VC: no state copy in Redis any more (`svc_insights_state` + `_ts`, up to 4 MB). A standby CMM (no fresh records in
@@ -12,7 +20,6 @@ Redis budget: 1 MB for svcCmm + svc-insights together (was ~7.3 MB worst case).
   16 error codes (32), 10 service ids per entry (20), the explanation for the first 5 (abnormal: 15).
 - An object no longer reported (service deleted, stats disabled) has its alerts closed after 2 samples (`gone`).
 - A traffic alert open across an hour without a learned baseline is measured against the baseline it was raised on.
-- `insights traffic`: the Since column is counted from the newest sample (summary or traffic), so an alert opened after the last summary sample no longer shows 00:00:00.
 
 ## 0.8.0 (15 Dec 2026)
 - S4 traffic per service / far end (new `svc_traffic.py`): reads the HASH `svc_traffic` (svcCmm, counters of the

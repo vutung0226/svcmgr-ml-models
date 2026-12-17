@@ -14,7 +14,8 @@ case "$1" in
     start)
         if [ -n "$(pid)" ]; then echo "svc-insights already running (pid $(pid))"; exit 0; fi
         if grep -q '^ *enable *= *no' $CONF 2>/dev/null; then echo "svc-insights disabled (enable = no in $CONF)"; exit 0; fi
-        if ! timeout 3 redis-cli ping > /dev/null 2>&1; then echo "Redis not running: install / enable telemetry-agent first"; exit 1; fi
+        # 0.9.1: no Redis check here: the detector waits for Redis itself (Redis can come up late after a reboot)
+        timeout 3 redis-cli ping > /dev/null 2>&1 || echo "Redis not running yet: the detector waits for it (telemetry-agent)"
         cd $DIR || exit 1
         ARGS="live --publish --log $LOG --state $DIR/state.json"
         [ -f $CONF ] && ARGS="$ARGS --config $CONF"

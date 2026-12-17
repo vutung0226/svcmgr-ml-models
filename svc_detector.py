@@ -71,7 +71,7 @@ ADVICE = {
 GLOBAL_FLAGS = ("vxlan-source-ip-missing", "l2gre-source-ip-missing", "vxlan-vrf-not-ready", "l2gre-vrf-not-ready",
                 "spb-admin-down")
 SERIES = ("far-ends-down", "saps-down", "ports-down", "services-down", "flap-events")
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 BULK_MIN = 5              # recent: 5+ findings of the same kind in one sample -> one grouped entry
 INSIGHTS_KEY = "svc_insights"
 MAX_FAULTS = 30           # Redis budget 1 MB with svcCmm (0.9.0): svc_insights hash about 30 KB at most
@@ -1205,11 +1205,16 @@ def main():
                 finally:
                     sys.exit(0)
             signal.signal(signal.SIGTERM, _stop)
-        if a.publish:
-            try:                                 # 0.9.0: state copies of older versions (up to 4 MB) out of Redis
+        old_keys = bool(a.publish)               # 0.9.0: state copies of older versions (up to 4 MB) out of Redis
+
+        def del_old_keys():
+            try:
                 redis(["del"] + list(OLD_STATE_KEYS))
+                return False
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
-                pass
+                return True                      # Redis not up yet: again when it answers
+        if old_keys:
+            old_keys = del_old_keys()
         last_save = time.time()
         since = src.now() - 3600 - 700          # rebuild state from the last hour (hourly repeat)
         n = 0
@@ -1219,6 +1224,7 @@ def main():
         next_find = 0
         dirty = False                            # an open fault changed since the last save
         peers = peer_addrs() if use_sync else []
+        redis_down = False
         while True:
             if standby and newest_summary() >= src.now() - 3 * max(60, int(det.period or 60)):
                 standby = False                  # takeover: svcCmm writes into our Redis now; learned state kept
@@ -1227,8 +1233,16 @@ def main():
                 out("STATUS records in the local Redis again: active (learned as standby, no re-learning)")
             try:
                 samples = group_samples(fetch_all(cur, since))
+                if redis_down:
+                    redis_down = False
+                    out("STATUS Redis answers again")
+                if old_keys and cur is src:
+                    old_keys = del_old_keys()
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
                 samples = []                     # master unreachable: found again below
+                if not redis_down:               # 0.9.1: Redis not up yet (boot) or restarted: keep waiting
+                    redis_down = True
+                    out("STATUS %s Redis not answering: waiting for it" % (cur.host or "local"))
             if first and len(samples) > 1:      # history: rebuild open faults and flap scores, do not learn rates
                 det.replaying = True
                 run_samples(det, samples[:-1], lambda f: None)
@@ -1251,7 +1265,10 @@ def main():
                 n += len(samples)
                 out("STATUS " + json.dumps(det.status()))
                 if a.publish and not standby:
-                    publish(det.snapshot())
+                    try:
+                        publish(det.snapshot())
+                    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+                        out("STATUS svc_insights not written: Redis not answering")
                 if a.state and save_due(time.time(), last_save, det.save_min, dirty):
                     dirty = False
                     try:

@@ -832,6 +832,43 @@ class V080Errors(unittest.TestCase):
         self.assertEqual(det.errors.codes["grm-connect-retry"].total, 1)
 
 
+class RedisLate(unittest.TestCase):
+    def test_live_waits_for_redis(self):
+        """0.9.1: the detector starts before Redis (boot) and keeps waiting; old keys deleted once Redis answers."""
+        import io, contextlib, subprocess
+        calls, up = [], {"n": 0}
+        rec = b'{"services":{"spb":[2,0]}}\n1797481000\n'
+
+        def fake(cmd, timeout=None):
+            calls.append(cmd)
+            if "zrangebyscore" in cmd:
+                up["n"] += 1
+            if up["n"] <= 3 * 6:                 # Redis down for the first 3 loops (6 keys read per loop)
+                raise subprocess.CalledProcessError(1, cmd)
+            if "zrangebyscore" in cmd and cmd[-3] == "svc_ts_summary":
+                return rec if "withscores" in cmd else b'{"ts":1797481000,"services":{"spb":[2,0]}}\n'
+            return b""
+        orig, sleep, argv = svc_detector.subprocess.check_output, svc_detector.time.sleep, sys.argv
+        orig_redis, orig_pub = svc_detector.redis, svc_detector.publish
+        svc_detector.subprocess.check_output = fake
+        svc_detector.redis = lambda args, host=None, run=None, timeout=None: fake(["redis-cli"] + args)
+        svc_detector.publish = lambda snap: fake(["redis-cli", "hset", "svc_insights"])
+        svc_detector.time.sleep = lambda s: None
+        sys.argv = ["svc_detector.py", "live", "--publish", "--samples", "1"]
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                svc_detector.main()
+        finally:
+            svc_detector.subprocess.check_output, svc_detector.time.sleep, sys.argv = orig, sleep, argv
+            svc_detector.redis, svc_detector.publish = orig_redis, orig_pub
+        o = buf.getvalue()
+        self.assertEqual(o.count("Redis not answering: waiting"), 1, o)
+        self.assertIn("Redis answers again", o)
+        dels = [c for c in calls if "del" in c]
+        self.assertGreaterEqual(len(dels), 2, "delete tried at start (down) and again once Redis answers")
+        self.assertTrue(any("hset" in c for c in calls), "svc_insights written once records come")
+
 class ShowSince(unittest.TestCase):
     def test_traffic_since_after_summary_ts(self):
         """0.9.0: a traffic alert opened after the last summary sample shows its real age, not 00:00:00."""

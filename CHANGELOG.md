@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.2 (17 Dec 2026)
+Flash writes: the state is written within a flash budget (`flash_kb_day`, default 512 KB a day). 0.9.1 wrote the
+whole state every 15 min: 131 KB with 2000 profiles, 236 KB with 900 traffic objects = 12-61 MB a day.
+- Two files. `state.json` (learned models + baseline + faults) is saved every `save_min` (now 60) minutes or less
+  often when it is big, so that it uses at most 3/4 of the budget (at least once a day), and at SIGTERM.
+  `state.json.faults` (open faults only, a few KB) is saved soon after a fault changes (>= 60 s apart), within 1/4
+  of the budget in any 24 h. At start the newer of the two gives the open faults.
+- Traffic baselines are kept on flash with 3 significant digits (at most 0.5 %; the step factor is 4): about half
+  the size (2000 traffic objects: 397 -> 223 KB).
+- Flash writes per day (host): 2000 profiles 384 KB, 900 traffic 384 KB, 2000 + 2000 475 KB, 5000 + 5000 0.88-1.2 MB
+  (one save a day). 0.9.1: 12, 22, 61, 151 MB.
+- Cost: a power cut or a reload (no SIGTERM) loses the learning since the last save (1-24 h); the models learn over
+  days, and a VC standby learns from the master's records, so a takeover loses nothing.
+
 ## 0.9.1 (16 Dec 2026)
 - Redis late after a reboot: postinst and `svc-insights.sh start` start the detector even when Redis is not up;
   the detector waits for Redis itself, however late (0.9.0 gave up after 10 min and never started; seen on HW

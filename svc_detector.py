@@ -71,7 +71,7 @@ ADVICE = {
 GLOBAL_FLAGS = ("vxlan-source-ip-missing", "l2gre-source-ip-missing", "vxlan-vrf-not-ready", "l2gre-vrf-not-ready",
                 "spb-admin-down")
 SERIES = ("far-ends-down", "saps-down", "ports-down", "services-down", "flap-events")
-VERSION = "0.9.1"
+VERSION = "0.9.2"
 BULK_MIN = 5              # recent: 5+ findings of the same kind in one sample -> one grouped entry
 INSIGHTS_KEY = "svc_insights"
 MAX_FAULTS = 30           # Redis budget 1 MB with svcCmm (0.9.0): svc_insights hash about 30 KB at most
@@ -120,7 +120,7 @@ class Detector(object):
     def __init__(self, raise_at=4.0, clear_at=1.0, half_life_min=1800, alpha=0.05, k=2.5, min_excess=2.5,
                  n_above=2, warmup=None, models=True, m2_n_above=3, m2_min_excess=6.0,
                  m4=True, m4_k=10, m4_n=15, m4_q=0.995, m2_alerts=False, min_excess_frac=0.05,
-                 settle_samples=10, confirm_samples=5, save_min=15, s3=True, s4=True,
+                 settle_samples=10, confirm_samples=5, save_min=60, s3=True, s4=True, flash_kb_day=512,
                  traffic_silent_min=10.0, traffic_step_x=4.0, traffic_step_min=50.0, err_min=5,
                  traffic_min_days=2.0, err_learn_s=86400):
         self.raise_at, self.clear_at, self.half_life_min = raise_at, clear_at, half_life_min
@@ -142,7 +142,8 @@ class Detector(object):
         # 0.7.1: faults loaded from a saved / synced state are kept quietly; one not reported again within
         # confirm_samples samples is closed (it recovered while no detector was reading)
         self.confirm_samples, self.confirm_left = confirm_samples, 0
-        self.save_min = save_min  # minutes between state saves (flash + Redis copy for the other CMMs)
+        self.save_min = save_min  # shortest gap (minutes) between two saves of the learned models (flash)
+        self.flash_kb_day = flash_kb_day  # 0.9.2: flash write budget per day; a big state is saved less often
         self.faults = {}          # object id -> {"reason", "kind", "service-ids", "since", "opened"}
         self.flaps = {}           # object id -> Flap
         self.rates = dict((s, Rate()) for s in SERIES)
@@ -567,7 +568,7 @@ class Detector(object):
                 "alpha": self.alpha, "k": self.k, "min_excess": self.min_excess, "n_above": self.n_above,
                 "m2_n_above": self.m2_n_above, "m2_min_excess": self.m2_min_excess,
                 "min_excess_frac": self.min_excess_frac, "m4": self.m4_on, "m4_k": self.m4_k, "m4_n": self.m4_n, "m4_q": self.m4_q, "m2_alerts": self.m2_alerts,
-                "settle_samples": self.settle_samples, "confirm_samples": self.confirm_samples, "save_min": self.save_min,
+                "settle_samples": self.settle_samples, "confirm_samples": self.confirm_samples, "save_min": self.save_min, "flash_kb_day": self.flash_kb_day,
                 "s3": self.s3, "s4": self.s4, "traffic_silent_min": self.traffic.silent_min,
                 "traffic_step_x": self.traffic.step_x, "traffic_step_min": self.traffic.step_min,
                 "err_min": self.errors.err_min,
@@ -692,7 +693,8 @@ CONFIG_KEYS = {             # key: (type, min, max)
     "m4_q": (float, 0.9, 0.9999),          # M4: threshold = this quantile of the scores while learning
     "settle_samples": (int, 0, 100),       # after a data gap: samples without L3 / M2 / M4 alerts or learning (0.7.1)
     "confirm_samples": (int, 1, 100),      # loaded faults not reported again within this many samples are closed
-    "save_min": (int, 1, 1440),            # minutes between state saves (flash + copy for the other CMMs)
+    "save_min": (int, 1, 1440),            # shortest gap in minutes between two saves of the learned models
+    "flash_kb_day": (int, 64, 16384),      # flash writes per day for the state (0.9.2); sets the save gap
     "traffic_silent_min": (float, 0.0, 1e9),  # S4: a silent service needs this many packets/s normally
     "traffic_step_x": (float, 1.5, 1000.0),   # S4: traffic step = this factor above / below the baseline ...
     "traffic_step_min": (float, 0.0, 1e9),    # ... and at least this many packets/s of difference
@@ -847,11 +849,63 @@ REDIS_TIMEOUT = 10
 # 0.7.2: findings that change the open faults kept in the state: saved right after them (at most every SAVE_GAP s)
 STATE_KINDS = frozenset(("fault", "fault-closed", "abnormal", "abnormal-closed", "chronic"))
 SAVE_GAP = 60
+FIND_GAP = 900             # VC standby: seconds between two looks for the master
 
 
 def save_due(now, last_save, save_min, dirty):
     """Periodic save every save_min minutes, or soon after an open fault changed."""
     return now - last_save >= 60 * save_min or (dirty and now - last_save >= SAVE_GAP)
+
+
+# 0.9.2 flash budget. 0.9.1 wrote the whole state every 15 min: 131 KB with 2000 profiles, 236 KB with 900 traffic
+# objects, 649 KB with 2000 + 2000 = 12-61 MB a day. Now two files:
+#   <state>         learned models + baseline + faults, saved every model_gap() (save_min .. 24 h), and at SIGTERM;
+#   <state>.faults  open faults only (small), saved soon after they change (FaultsBudget: >= 60 s apart).
+# The models share is 3/4 of flash_kb_day, the faults share 1/4. Losing a few hours of learning at a power cut or a
+# reload (no SIGTERM) costs little: the models learn over days, and a VC standby learns from the master's records.
+FAULTS_SUFFIX = ".faults"
+MODEL_SHARE = 0.75
+
+
+def model_gap(size, save_min, kb_day):
+    """Seconds between two model saves of `size` bytes so the day stays within MODEL_SHARE of kb_day."""
+    return int(min(86400, max(60 * save_min, size * 86400.0 / (kb_day * 1024 * MODEL_SHARE))))
+
+
+class FaultsBudget(object):
+    """Open-fault saves: at most every SAVE_GAP s and at most (1 - MODEL_SHARE) of kb_day in any 24 h; when the
+    budget is used up (a flapping network), the next save waits until older saves leave the 24 h window."""
+    def __init__(self, kb_day):
+        self.limit = kb_day * 1024 * (1 - MODEL_SHARE)
+        self.done = []                       # (time, bytes) of the saves of the last 24 h
+
+    def ok(self, now, size):
+        self.done = [d for d in self.done if now - d[0] < 86400]
+        if self.done and now - self.done[-1][0] < SAVE_GAP:
+            return False
+        return sum(d[1] for d in self.done) + size <= self.limit
+
+    def add(self, now, size):
+        self.done.append((now, size))
+
+
+def faults_blob(det, ts):
+    return zlib.compress(json.dumps({"ts": int(ts), "faults": det.faults_state(), "version": VERSION},
+                                    separators=(",", ":")).encode(), 6)
+
+
+def save_faults(det, path, ts):
+    blob = faults_blob(det, ts)
+    write_blob(blob, path + FAULTS_SUFFIX)
+    return blob
+
+
+def newer_faults(saved, path):
+    """Open faults from <state>.faults when that file is newer than the main state, else from the main state."""
+    fs = load_state(path + FAULTS_SUFFIX)
+    if fs and isinstance(fs.get("faults"), dict) and int(fs.get("ts", 0)) >= int((saved or {}).get("ts", 0)):
+        return fs["faults"], int(fs.get("ts", 0))
+    return (saved or {}).get("faults"), int((saved or {}).get("ts", 0))
 
 
 def redis(args, host=None, run=subprocess.check_output, timeout=REDIS_TIMEOUT):
@@ -1186,8 +1240,9 @@ def main():
             if saved and saved.get("models") and src.now() - int(saved.get("ts", 0)) <= 30 * 86400:
                 det.load_models(saved["models"])
                 out("STATUS models reloaded from %s (%d profiles)" % (a.state, len(det.profiles.p)))
-            if saved and src.now() - int(saved.get("ts", 0)) <= 86400:
-                n = det.load_faults(saved.get("faults"))
+            faults, fts = newer_faults(saved, a.state) if a.state else (None, 0)
+            if faults and src.now() - fts <= 86400:
+                n = det.load_faults(faults)
                 if n:
                     out("STATUS %d open faults reloaded from %s (closed if not reported within %d samples)"
                         % (n, a.state, det.confirm_samples))
@@ -1216,6 +1271,7 @@ def main():
         if old_keys:
             old_keys = del_old_keys()
         last_save = time.time()
+        mgap, fbud = 60 * det.save_min, FaultsBudget(det.flash_kb_day)
         since = src.now() - 3600 - 700          # rebuild state from the last hour (hourly repeat)
         n = 0
         first = True
@@ -1269,15 +1325,30 @@ def main():
                         publish(det.snapshot())
                     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
                         out("STATUS svc_insights not written: Redis not answering")
-                if a.state and save_due(time.time(), last_save, det.save_min, dirty):
+                now = time.time()
+                if a.state and now - last_save >= mgap:
                     dirty = False
                     try:
-                        save_state(det, a.state)
+                        blob = save_state(det, a.state)
+                        g = model_gap(len(blob), det.save_min, det.flash_kb_day)
+                        if g != mgap:
+                            out("STATUS state %d KB: saved every %d min (flash %d KB a day)"
+                                % (len(blob) // 1024, g // 60, det.flash_kb_day))
+                        mgap = g
                     except (IOError, OSError) as e:
                         out("STATUS state not saved: %s" % e)
-                    last_save = time.time()
+                    last_save = now
+                elif a.state and dirty:
+                    blob = faults_blob(det, det.last_ts or src.now())
+                    if fbud.ok(now, len(blob)):
+                        dirty = False
+                        try:
+                            write_blob(blob, a.state + FAULTS_SUFFIX)
+                            fbud.add(now, len(blob))
+                        except (IOError, OSError) as e:
+                            out("STATUS faults not saved: %s" % e)
             elif peers and time.time() - last_new >= 600 and time.time() >= next_find:
-                next_find = time.time() + 60 * det.save_min      # (re)find the master every save_min
+                next_find = time.time() + FIND_GAP               # (re)find the master every 15 min
                 master = find_master(src.now(), peers)
                 if master and (not standby or master != cur.host):
                     out("STATUS standby: no new records here, %s has them (VC master); learning from its records"

@@ -53,6 +53,13 @@ def slot_of(ts):
     return (24 if t.tm_wday >= 5 else 0) + t.tm_hour
 
 
+def sig3(v):
+    """0.9.2: 3 significant digits on flash (0.5 % at most; the step factor is 4): about half the state size."""
+    if v >= 100:
+        return int(float("%.3g" % v))
+    return float("%.3g" % v) if v > 0 else 0
+
+
 class TObj(object):
     __slots__ = ("mean", "n", "rxs", "emu", "cus", "cnt", "alert", "last", "first", "ev")
 
@@ -68,9 +75,9 @@ class TObj(object):
         self.ev = array("f")       # last EVID total packets/s
 
     def dump(self):
-        return {"m": [round(v, 2) for v in self.mean], "n": self.n.tolist(), "r": round(self.rxs, 4),
+        return {"m": [sig3(v) for v in self.mean], "n": self.n.tolist(), "r": round(self.rxs, 4),
                 "e": round(self.emu, 6), "c": round(self.cus, 6), "a": self.alert, "l": self.last, "f": self.first,
-                "v": [round(v, 1) for v in self.ev]}
+                "v": [sig3(v) for v in self.ev]}
 
     @classmethod
     def load(cls, d):

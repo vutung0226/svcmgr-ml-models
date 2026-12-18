@@ -1113,3 +1113,71 @@ class V071(unittest.TestCase):
         self.assertEqual(opt["sync"], "no")
         d = Detector(**det_kw)
         self.assertEqual((d.settle_samples, d.confirm_samples, d.save_min), (0, 3, 5))
+
+
+class V092Flash(unittest.TestCase):
+    """0.9.2: flash budget. Models saved every model_gap(), open faults in <state>.faults every faults_gap()."""
+
+    def test_gaps_keep_budget(self):
+        kb = 512
+        for size in (2300, 131 * 1024, 236 * 1024, 649 * 1024, 1615 * 1024):
+            g = svc_detector.model_gap(size, 60, kb)
+            self.assertGreaterEqual(g, 3600)
+            self.assertLessEqual(g, 86400)
+            if g < 86400:
+                self.assertLessEqual(size * 86400.0 / g, kb * 1024 * svc_detector.MODEL_SHARE + 1, size)
+        self.assertEqual(svc_detector.model_gap(2300, 60, kb), 3600, "small state: every save_min")
+        self.assertEqual(svc_detector.model_gap(10 << 20, 60, kb), 86400, "capped at one save a day")
+
+    def test_faults_file_newer_wins(self):
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "state.json")
+        det = Detector(warmup=5)
+        run(det, [(i, [V071.FE], None) for i in range(3)])
+        svc_detector.write_blob(svc_detector.zlib.compress(json.dumps({"ts": 100, "faults": {}}).encode()), path)
+        self.assertEqual(svc_detector.newer_faults(svc_detector.load_state(path), path), ({}, 100))
+        svc_detector.save_faults(det, path, 200)
+        faults, ts = svc_detector.newer_faults(svc_detector.load_state(path), path)
+        self.assertEqual(ts, 200)
+        self.assertEqual(set(faults), set(det.faults))
+        self.assertTrue(faults)
+        svc_detector.write_blob(svc_detector.zlib.compress(json.dumps({"ts": 300, "faults": {}}).encode()), path)
+        self.assertEqual(svc_detector.newer_faults(svc_detector.load_state(path), path), ({}, 300), "older faults file")
+        self.assertEqual(svc_detector.newer_faults(None, os.path.join(d, "none")), (None, 0))
+
+    def test_config_key(self):
+        fh = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
+        fh.write("flash_kb_day = 256\n")
+        fh.close()
+        kw, warn = svc_detector.load_config(fh.name)
+        os.unlink(fh.name)
+        self.assertEqual(warn, [])
+        det_kw, _ = svc_detector.split_options(kw)
+        d = Detector(**det_kw)
+        self.assertEqual((d.flash_kb_day, d.save_min), (256, 60))
+        self.assertEqual(d.config()["flash_kb_day"], 256)
+
+    def test_faults_budget(self):
+        fb = svc_detector.FaultsBudget(512)              # 128 KB a day for fault saves
+        self.assertTrue(fb.ok(0, 1000))
+        fb.add(0, 1000)
+        self.assertFalse(fb.ok(59, 1000), "SAVE_GAP")
+        self.assertTrue(fb.ok(60, 1000), "small file: saved a minute later")
+        t, n = 60, 1
+        while fb.ok(t, 1000):                            # flapping: a fault change every minute
+            fb.add(t, 1000)
+            t, n = t + 60, n + 1
+        self.assertLessEqual(n * 1000, 128 * 1024)
+        self.assertGreater(n, 100)
+        self.assertFalse(fb.ok(t + 3600, 1000), "budget used up")
+        self.assertTrue(fb.ok(86400 + 1, 1000), "the oldest saves left the 24 h window")
+
+    def test_traffic_sig3_roundtrip(self):
+        o = svc_traffic.TObj(0)
+        o.mean[0], o.mean[1], o.mean[2], o.ev = 123456.7, 78.94, 0.01234, svc_traffic.array("f", [4321.9])
+        d = json.loads(json.dumps(o.dump()))
+        self.assertEqual(d["m"][:3], [123000, 78.9, 0.0123])
+        p = svc_traffic.TObj.load(d)
+        for a, b in zip(o.mean[:3], p.mean[:3]):
+            self.assertLess(abs(a - b) / a, 0.005)
+        self.assertEqual(d["v"], [4320])

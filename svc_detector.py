@@ -119,7 +119,7 @@ class Rate(object):
 class Detector(object):
     def __init__(self, raise_at=4.0, clear_at=1.0, half_life_min=1800, alpha=0.05, k=2.5, min_excess=2.5,
                  n_above=2, warmup=None, models=True, m2_n_above=3, m2_min_excess=6.0,
-                 m4=True, m4_k=10, m4_n=15, m4_q=0.995, m2_alerts=False, min_excess_frac=0.05,
+                 m4=True, m4_k=20, m4_n=30, m4_q=0.995, m2_alerts=False, min_excess_frac=0.05,
                  settle_samples=10, confirm_samples=5, save_min=60, s3=True, s4=True, flash_kb_day=512,
                  traffic_silent_min=10.0, traffic_step_x=4.0, traffic_step_min=50.0, err_min=5,
                  traffic_min_days=2.0, err_learn_s=86400):

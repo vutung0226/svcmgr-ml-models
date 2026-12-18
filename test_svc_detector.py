@@ -971,7 +971,7 @@ class M4Rare(unittest.TestCase):
 
     def test_detector_finding_config_and_switch_off(self):
         det = svc_detector.Detector()
-        self.assertEqual(det.config()["m4_k"], 10)
+        self.assertEqual((det.config()["m4_k"], det.config()["m4_n"]), (20, 30), "0.9.2 default")
         det.rare = self.learned()
         out = []
         for i in range(6):

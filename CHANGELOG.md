@@ -11,6 +11,10 @@ whole state every 15 min: 131 KB with 2000 profiles, 236 KB with 900 traffic obj
   the size (2000 traffic objects: 397 -> 223 KB).
 - Flash writes per day (host): 2000 profiles 384 KB, 900 traffic 384 KB, 2000 + 2000 475 KB, 5000 + 5000 0.88-1.2 MB
   (one save a day). 0.9.1: 12, 22, 61, 151 MB.
+- M4 rare pattern default 20 rare samples of the last 30 (was 10 of 15). Pair test on 10 recorded customer networks,
+  tuned on 1-5 (best found with false alarms <= 0.4 a day, margin below the 0.5 limit), reported on held-out 6-10:
+  M1 + M4 60/72 found at 0.27 false alarms a day (10/15: 65/72 at 0.60, over the limit). M4 raises after 20 min
+  instead of 10.
 - Cost: a power cut or a reload (no SIGTERM) loses the learning since the last save (1-24 h); the models learn over
   days, and a VC standby learns from the master's records, so a takeover loses nothing.
 

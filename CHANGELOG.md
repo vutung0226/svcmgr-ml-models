@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.3 (18 Dec 2026)
+Scale: object caps sized so the flash writes stay under 1 MB a day at any number of services (24k services tested).
+- `svc_traffic.MAX_OBJECTS` 6000 -> 5000, same as `svc_models.MAX_PROFILES` (5000). Worst case (every profile with
+  20 episodes, every traffic object with 48 distinct hourly baselines): state 862 KB written once a day + open-fault
+  file at most 128 KB a day = 990 KB a day. With 6000 traffic objects the worst case was over 1 MB; 5200 is the limit.
+  With typical traffic shapes 7500 would fit; the cap is set for the worst case.
+- Above the caps the detector keeps the most recently seen objects (profiles: the least recently seen 5 % are dropped
+  when full, never one marked normal; traffic: new objects are not learned until old ones are dropped after 7 days).
+- Bench (tools/bench_scale.py, 24000 services + 2000 far ends, 500 down, 10 changes a minute, traffic of all
+  services every 300 s) on an OS6575 sim (2 vCPU QEMU): RSS 31 MB, fault sample 11 ms / 60 s, traffic sample
+  0.28-0.35 s / 300 s (about 0.13 % CPU), state 472-596 KB, save 1 s, load 0.3 s. Caps raised to 24000 for
+  comparison: RSS 62 MB, about 0.45 % CPU, state 2.2 MB = 2.2 MB of flash a day.
+- No AOS8 switch holds 24k services: OS6575 sim stops at 225, OS6870 at 2048 ("Hardware Resources for Service
+  exhausted"), svcNi caps OS6900 Q32/X72 at 8192.
+
 ## 0.9.2 (17 Dec 2026)
 Flash writes: the state is written within a flash budget (`flash_kb_day`, default 512 KB a day). 0.9.1 wrote the
 whole state every 15 min: 131 KB with 2000 profiles, 236 KB with 900 traffic objects = 12-61 MB a day.

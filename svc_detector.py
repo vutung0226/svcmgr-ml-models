@@ -71,7 +71,7 @@ ADVICE = {
 GLOBAL_FLAGS = ("vxlan-source-ip-missing", "l2gre-source-ip-missing", "vxlan-vrf-not-ready", "l2gre-vrf-not-ready",
                 "spb-admin-down")
 SERIES = ("far-ends-down", "saps-down", "ports-down", "services-down", "flap-events")
-VERSION = "0.9.2"
+VERSION = "0.9.3"
 BULK_MIN = 5              # recent: 5+ findings of the same kind in one sample -> one grouped entry
 INSIGHTS_KEY = "svc_insights"
 MAX_FAULTS = 30           # Redis budget 1 MB with svcCmm (0.9.0): svc_insights hash about 30 KB at most

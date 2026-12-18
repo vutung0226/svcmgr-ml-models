@@ -888,6 +888,36 @@ class ShowSince(unittest.TestCase):
             svc_insights.load, sys.argv = orig, argv
         self.assertIn("00:02:00", buf.getvalue())
 
+class V093Caps(unittest.TestCase):
+    """0.9.3: object caps sized so a full state (worst case) + the faults budget stays under 1 MB of flash a day."""
+
+    def test_caps(self):
+        self.assertEqual(svc_models.MAX_PROFILES, 5000)
+        self.assertEqual(svc_traffic.MAX_OBJECTS, svc_models.MAX_PROFILES)
+
+    def test_full_state_under_1mb_a_day(self):
+        import math
+        import random
+        rnd, t0 = random.Random(1), 1797033600
+        det = Detector(models=True)
+        for i in range(svc_models.MAX_PROFILES):
+            p = det.profiles.get("service %d" % i, create=True)
+            for _ in range(svc_models.MAX_EPISODES):
+                st = t0 + rnd.randint(0, 27 * 86400)
+                p.add_episode(st, rnd.randint(60, 7200), st + 7200)
+        for i in range(svc_traffic.MAX_OBJECTS):
+            o = svc_traffic.TObj(t0)
+            o.n = svc_traffic.array("H", [84] * 48)
+            o.mean = svc_traffic.array("f", [rnd.uniform(10, 5000) * (1 + math.sin(s)) for s in range(48)])
+            o.ev = svc_traffic.array("f", [rnd.uniform(10, 5000)] * svc_traffic.EVID)
+            det.traffic.obj["service %d" % i] = o
+        size = len(svc_detector.state_blob(det))
+        gap = svc_detector.model_gap(size, 60, 512)
+        model_day = size * 86400.0 / gap
+        faults_day = 512 * 1024 * (1 - svc_detector.MODEL_SHARE)
+        self.assertLess(model_day + faults_day, 1024 * 1024, "model %d B/day + faults %d B/day" % (model_day, faults_day))
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -37,7 +37,7 @@ OCC_RARE = 0.25             # down in fewer than this share of the past weeks at
 OCC_USUAL = 0.75            # down in at least this share of the past weeks at this hour = usual (duration ignored)
 OCC_MIN_AGE = 600           # ... once the fault is 10 min old (short blips are judged by duration only)
 MAX_EPISODES = 20           # durations kept per object
-MAX_PROFILES = 5000
+MAX_PROFILES = 5000          # flash: full worst-case state (20 episodes each + 5000 traffic objects) 862 KB + faults 128 KB < 1 MB a day
 
 ABNORMAL_AT = 0.8           # score to raise "abnormal"
 NORMAL_AT = 0.6             # score below it clears it (hysteresis)

@@ -19,7 +19,7 @@ from array import array
 
 SLOTS = 48                 # weekday / weekend x 24 hours (UTC)
 EVID = 9                   # last samples kept for the Evidence line
-MAX_OBJECTS = 6000
+MAX_OBJECTS = 5000         # 0.9.3 (was 6000): same bound as svc_models.MAX_PROFILES, flash < 1 MB a day at any scale
 DROP_AFTER = 7 * 86400
 MAX_CODES = 64
 

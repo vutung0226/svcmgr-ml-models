@@ -1,5 +1,5 @@
 #!/bin/sh
-# build svc-insights_<ver>.deb from detector/ (layout like kaos-telemetry-agent: files in /var and /etc, postinst copies)
+# build dist/svc-insights_<ver>.deb from the files in this directory (layout like kaos-telemetry-agent: files in /var and /etc, postinst copies them to /flash/svc-insights)
 set -e
 D=$(cd "$(dirname "$0")" && pwd)
 V=$(sed -n 's/^Version: //p' $D/pkg/DEBIAN/control)

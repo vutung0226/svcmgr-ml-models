@@ -276,6 +276,7 @@ class Detector(object):
                 if self.models and self.m4_on:
                     out += self._rare(ts, x, ch_fe, ch_po)
         if self.s3 and not self.replaying:
+            self.errors.begin(ts)
             out += self._error_findings(ts, self.errors.tick(ts))
         if not self.replaying:
             self.recent = (self.recent + compact(out))[-MAX_RECENT:]

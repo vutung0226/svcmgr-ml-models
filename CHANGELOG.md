@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+- S3: the learning day for `error-new` starts at the detector's first sample, not at the first svcCmm error. Before,
+  a switch that ran clean for days did not report its first error code (and any other code in the next 24 h) as new.
+
 ## 0.9.3 (18 Dec 2026)
 Scale: object caps sized so the flash writes stay under 1 MB a day at any number of services (24k services tested).
 - `svc_traffic.MAX_OBJECTS` 6000 -> 5000, same as `svc_models.MAX_PROFILES` (5000). Worst case (every profile with

@@ -311,10 +311,15 @@ class Errors(object):
     def limit(self, c):
         return c.mean + self.k * math.sqrt(max(c.mean, 1.0))
 
-    def add(self, ts, r):
-        out = []
+    def begin(self, ts):
+        """Start the learning clock at the first detector sample, not at the first error: a switch that ran clean
+        for days must report its first error code as new."""
         if not self.start:
             self.start = int(ts)
+
+    def add(self, ts, r):
+        out = []
+        self.begin(ts)          # fallback when no sample was seen before (replay of an error dump)
         code = str(r.get("code") or "unknown")
         n = max(1, int(r.get("count", 1)))
         c = self.codes.get(code)

@@ -788,6 +788,22 @@ class V080Errors(unittest.TestCase):
         self.assertEqual(out[0]["reason"], "smgrFoo@123")
         self.assertIn("service-manager team", out[0]["advice"])
 
+    def test_learning_clock_starts_at_detector_start(self):
+        """The first error after a clean day is new: learning counts from the first sample, not the first error."""
+        det = Detector(warmup=5)
+        det.update(T0, [], None)
+        det.update(T0 + 86400, [], None)                   # one day of samples, no error
+        out = det.update_errors([self.erec(T0 + 86400 + 60)])
+        self.assertEqual([f["finding"] for f in out], ["error-new"])
+        det = Detector(warmup=5)
+        det.update(T0, [], None)
+        out = det.update_errors([self.erec(T0 + 3600)])    # still learning
+        self.assertEqual(out, [])
+        st = json.loads(json.dumps(det.models_state()))
+        d2 = Detector(warmup=5)
+        d2.load_models(st)
+        self.assertEqual(d2.errors.start, T0, "the clock survives a restart")
+
     def test_burst_and_normal(self):
         det = Detector(warmup=5)
         recs = [self.erec(T0 + h * 3600 + 60) for h in range(30)]       # 1 per hour for 30 h

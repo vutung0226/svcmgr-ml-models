@@ -4,7 +4,8 @@
 Reads the svcCmm records in Redis (svc_ts_far_end / service / port / global / summary) and produces findings:
   layer 1  rules        a record with a reason opens a fault finding, an up or cleared record closes it
   layer 2  flap score   per root-cause object: score = score * 2^(-dt/H) + changes, raise >= RAISE, clear < CLEAR
-  layer 3  event rate   EWMA baseline (the only learned model) of 5 per-switch series from the summary
+  layer 3  event rate   EWMA baseline of 5 per-switch series from the summary (0.9.4: the shared EventRate model of
+                        switch-agent-core >= 1.0.10, agent_core.ml_groups; without it a built-in copy)
   models   M1 per-object profile, M2 seasonal count baseline, M4 rare switch pattern (0.6.5, svc_models)
   0.8.0    S4 traffic per service / far end (HASH svc_traffic, every 300 s) and S3 svcCmm errors (ZSET svc_ts_error),
            svc_traffic.py: silent service, traffic step, one-way traffic, errors high; new error, error burst
@@ -41,6 +42,93 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import svc_models  # noqa: E402
 import svc_traffic  # noqa: E402
 
+# 0.9.4: the event-rate model (layer 3) is the shared one in switch-agent-core (agent_core.ml_groups.EventRate,
+# core >= 1.0.10; same rules and numbers as this detector's own Rate up to 0.9.3, checked finding for finding on the
+# 10 simulated customers). Looked for in SWITCH_AGENT_CORE, /etc/switch-agent-core (the installed package) and the
+# source tree (sw/afn/switch_insights/core). Not found: the built-in copy below runs layer 3 (same rules and numbers),
+# so layer 3 never goes off on a platform without the core (the core is not built for every telemetry platform yet).
+CORE_DIRS = (os.environ.get("SWITCH_AGENT_CORE"), "/etc/switch-agent-core",
+             os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "afn",
+                                           "switch_insights", "core")))
+
+
+def _load_event_rate():
+    """(EventRate class or None, where it came from / why not)."""
+    for d in CORE_DIRS:
+        if d and os.path.isfile(os.path.join(d, "agent_core", "ml_groups.py")):
+            if d not in sys.path:
+                sys.path.append(d)   # appended: never hides a module of this package or the standard library
+            try:
+                from agent_core.ml_groups import EventRate as cls
+                return cls, d
+            except (ImportError, SyntaxError) as error:
+                return None, "switch-agent-core in %s has no EventRate (needs >= 1.0.10): %s" % (d, error)
+    return None, "switch-agent-core (>= 1.0.10) not found"
+
+
+class BuiltinEventRate(object):
+    """Fallback for agent_core.ml_groups.EventRate (switch-agent-core 1.0.10) when the core is not installed: the
+    0.9.3 layer-3 rules with the same calls. Keep it in step with the core until the core is on every platform."""
+    EPS = 1e-6
+
+    def __init__(self, n, alpha=0.05, k=2.5, min_excess=2.5, min_excess_frac=0.05, warm=1440, slow=10.0):
+        self.n, self.alpha, self.k, self.slow = n, alpha, k, slow
+        self.min_excess, self.min_excess_frac, self.warm = min_excess, min_excess_frac, warm
+        self.mean = [0.0] * n
+        self.count = [0] * n
+
+    @staticmethod
+    def _at(values, i):
+        if values is None:
+            return None
+        return values[i] if isinstance(values, (list, tuple)) else values
+
+    def width(self, i):
+        return math.sqrt(max(self.mean[i], 1.0))
+
+    def limit(self, i):
+        return self.mean[i] + self.k * self.width(i)
+
+    def band(self, i):
+        return self.mean[i] + self.width(i)
+
+    def ready(self, i):
+        return self.count[i] >= self.warm
+
+    def need(self, i, objects=None):
+        return max(self.min_excess, self.min_excess_frac * (self._at(objects, i) or 0))
+
+    def over(self, x, objects=None):
+        return [self.ready(i) and x[i] >= self.limit(i) - self.EPS and x[i] - self.mean[i] >= self.need(i, objects) - self.EPS
+                for i in range(self.n)]
+
+    def hot(self, x, expected=None, objects=None):
+        out = []
+        for i, is_over in enumerate(self.over(x, objects)):
+            exp = self._at(expected, i)
+            if is_over and not (exp is not None and x[i] < exp - self.EPS):
+                out.append(i)
+        return out
+
+    def update(self, x, learn=None, objects=None):
+        skip = self.over(x, objects) if learn is None else None
+        for i in range(self.n):
+            if learn is None:
+                if skip[i]:
+                    continue
+            elif not self._at(learn, i):
+                continue
+            a = self.alpha if (self.count[i] < self.warm or x[i] <= self.band(i)) else self.alpha / self.slow
+            self.mean[i] = x[i] if self.count[i] == 0 else self.mean[i] + a * (x[i] - self.mean[i])
+            self.count[i] += 1
+
+
+SharedEventRate, SHARED_FROM = _load_event_rate()
+if SharedEventRate is not None:
+    EventRate, EVENT_RATE_FROM = SharedEventRate, "shared EventRate from " + SHARED_FROM
+else:
+    EventRate, EVENT_RATE_FROM = BuiltinEventRate, "built-in (" + SHARED_FROM + ")"
+
 KEYS = ("global", "far_end", "service", "port")
 ADVICE = {
     "far-end-unreachable": "fix routing to the far end, or the far-end address (must be the peer loopback)",
@@ -71,7 +159,7 @@ ADVICE = {
 GLOBAL_FLAGS = ("vxlan-source-ip-missing", "l2gre-source-ip-missing", "vxlan-vrf-not-ready", "l2gre-vrf-not-ready",
                 "spb-admin-down")
 SERIES = ("far-ends-down", "saps-down", "ports-down", "services-down", "flap-events")
-VERSION = "0.9.3"
+VERSION = "0.9.4"
 BULK_MIN = 5              # recent: 5+ findings of the same kind in one sample -> one grouped entry
 INSIGHTS_KEY = "svc_insights"
 MAX_FAULTS = 30           # Redis budget 1 MB with svcCmm (0.9.0): svc_insights hash about 30 KB at most
@@ -108,12 +196,36 @@ class Flap(object):
 
 
 class Rate(object):
-    """Event-rate baseline: EWMA of the count per sample, Poisson-like limit (learned on each switch)."""
-    __slots__ = ("mean", "n", "above", "alert", "s_above", "s_alert")
+    """Alarm state of one event-rate series. 0.9.4: the learned count (mean, n) lives in the shared EventRate model
+    (one model for all SERIES, index i): the shared one of switch-agent-core, or BuiltinEventRate without the core."""
+    __slots__ = ("model", "i", "_mean", "_n", "above", "alert", "s_above", "s_alert")
 
-    def __init__(self):
-        self.mean, self.n, self.above, self.alert = 0.0, 0, 0, False
+    def __init__(self, model=None, i=0):
+        self.model, self.i, self._mean, self._n = model, i, 0.0, 0
+        self.above, self.alert = 0, False
         self.s_above, self.s_alert = 0, False       # M2 seasonal alert state
+
+    @property
+    def mean(self):
+        return self.model.mean[self.i] if self.model is not None else self._mean
+
+    @mean.setter
+    def mean(self, value):
+        if self.model is not None:
+            self.model.mean[self.i] = float(value)
+        else:
+            self._mean = float(value)
+
+    @property
+    def n(self):
+        return self.model.count[self.i] if self.model is not None else self._n
+
+    @n.setter
+    def n(self, value):
+        if self.model is not None:
+            self.model.count[self.i] = int(value)
+        else:
+            self._n = int(value)
 
 
 class Detector(object):
@@ -146,7 +258,9 @@ class Detector(object):
         self.flash_kb_day = flash_kb_day  # 0.9.2: flash write budget per day; a big state is saved less often
         self.faults = {}          # object id -> {"reason", "kind", "service-ids", "since", "opened"}
         self.flaps = {}           # object id -> Flap
-        self.rates = dict((s, Rate()) for s in SERIES)
+        self.rate_model = EventRate(len(SERIES), alpha=alpha, k=k, min_excess=min_excess,
+                                    min_excess_frac=min_excess_frac) if EventRate is not None else None
+        self.rates = dict((s, Rate(self.rate_model, i)) for i, s in enumerate(SERIES))
         self.period = None
         self.last_ts = 0
         self.samples = 0
@@ -513,14 +627,22 @@ class Detector(object):
         return out
 
     def _rate(self, ts, name, x, exp=None):
+        """Layer 3 with the shared EventRate model (0.9.4): the model says whether the count is over the limit and
+        learns it; this detector keeps the confirmation (n_above samples), the clear level and the findings."""
+        m = self.rate_model
+        if m is None:
+            return []
         r = self.rates[name]
-        lim = r.mean + self.k * math.sqrt(max(r.mean, 1.0))
+        i = r.i
+        m.alpha, m.k, m.min_excess, m.min_excess_frac = self.alpha, self.k, self.min_excess, self.min_excess_frac
+        m.warm = self.warmup_samples()            # 1 day of samples at the measured period
+        xs, objects, expected = [0.0] * m.n, [0] * m.n, [None] * m.n
+        xs[i], objects[i] = x, self.last_tot.get(name, 0)
+        expected[i] = exp[1] if exp is not None else None   # M2: a count expected at this time is not an alert
+        lim = m.limit(i)
         out = []
-        ready = r.n >= self.warmup_samples()
-        need = max(self.min_excess, self.min_excess_frac * self.last_tot.get(name, 0))
-        raw = ready and x >= lim - 1e-6 and (x - r.mean) >= need - 1e-6
-        # M2: a count the seasonal baseline expects at this time is not an alert (e.g. a weekly maintenance window)
-        anomalous = raw and not (exp is not None and x < exp[1] - 1e-6)
+        raw = m.over(xs, objects)[i]
+        anomalous = i in m.hot(xs, expected, objects)
         if anomalous:
             r.above += 1
             if not r.alert and r.above >= self.n_above:
@@ -530,18 +652,16 @@ class Detector(object):
                                    old_status="normal", new_status="high"))
         else:
             r.above = 0
-            if r.alert and x <= r.mean + math.sqrt(max(r.mean, 1.0)):
+            if r.alert and x <= m.band(i):
                 r.alert = False
                 out.append(self._f(ts, "rate-normal", "switch", name, "back to normal", now=x,
                                    normal=round(r.mean, 2), old_status="high", new_status="normal"))
-        if not raw:                          # an anomalous sample is not learned
-            # guarded learning: a sample between the normal band (mean + sqrt) and the alert limit is learned 10x
-            # slower, so an event just under the limit does not lift the baseline (9 Dec run: 3 of 4 far ends down
-            # for 6 min raised the far-ends-down mean from 1.0 to 1.76)
-            soft = r.mean + math.sqrt(max(r.mean, 1.0))
-            a = self.alpha if (r.n < self.warmup_samples() or x <= soft) else self.alpha / 10
-            r.mean = x if r.n == 0 else r.mean + a * (x - r.mean)
-            r.n += 1
+        # an anomalous sample is not learned; one between the normal band (mean + sqrt) and the limit is learned 10x
+        # slower, so an event just under the limit does not lift the baseline (9 Dec run: 3 of 4 far ends down for
+        # 6 min raised the far-ends-down mean from 1.0 to 1.76). The model applies both rules.
+        learn = [False] * m.n
+        learn[i] = not raw
+        m.update(xs, learn=learn)
         return out
 
     @staticmethod
@@ -560,6 +680,7 @@ class Detector(object):
                 "flap-objects": len(self.flaps), "flapping": sorted(o for o, f in self.flaps.items() if f.alert),
                 "rates": dict((s, {"mean": round(r.mean, 3), "n": r.n, "alert": r.alert})
                               for s, r in self.rates.items()),
+                "event-rate": EVENT_RATE_FROM,
                 "state-bytes-est": 16 * len(self.flaps) + 16 * len(SERIES) + 64 * len(self.faults) + 150 * len(self.profiles.p),
                 "profiles": len(self.profiles.p),
                 "config": self.config()}
@@ -1226,6 +1347,7 @@ def main():
             if announce:
                 out("STATUS start v%s config %s options %s" % (VERSION, json.dumps(det.config(), sort_keys=True),
                                                                json.dumps(opt, sort_keys=True)))
+                out("STATUS event-rate model: %s" % EVENT_RATE_FROM)
             loaded = False
             if a.publish:
                 try:

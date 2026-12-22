@@ -1,5 +1,5 @@
 Package: svc-insights
-Version: 0.9.3
+Version: 0.9.4
 Section: base
 Installed-Size: 40
 Priority: optional
@@ -11,4 +11,6 @@ Maintainer: Admin <admin@al-enterprise.com>
 Description: Service Manager telemetry detector (prototype)
  Reads the svcCmm svc_ts_* records in the local Redis and writes the
  svc_insights hash (open faults with actions, flapping, event-rate alerts,
- models M1 profile, M2 seasonal, M4 rare switch pattern).
+ models M1 profile, M2 seasonal, M4 rare switch pattern). The event-rate
+ layer uses the shared EventRate model of switch-agent-core (>= 1.0.10,
+ /etc/switch-agent-core); without it a built-in copy.

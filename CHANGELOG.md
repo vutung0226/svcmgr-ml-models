@@ -1,8 +1,29 @@
 # Changelog
 
-## Unreleased
-- S3: the learning day for `error-new` starts at the detector's first sample, not at the first svcCmm error. Before,
-  a switch that ran clean for days did not report its first error code (and any other code in the next 24 h) as new.
+## 0.9.4 (21 Dec 2026)
+The event-rate layer (L3) uses the shared model `EventRate` of switch-agent-core (`agent_core.ml_groups`, core
+1.0.10) in place of its own copy, as asked for the shared ML library.
+- Same rules and numbers as 0.9.3: EWMA of the count per sample, limit mean + k * sqrt(max(mean, 1)), minimum jump
+  max(min_excess, min_excess_frac x objects), no learning over the limit, 10x slower learning just under it, M2
+  limit as the expected count. Checked on the 10 simulated customers (simnet2, M2 on and off): every rate-high /
+  rate-normal finding and the learned means identical to 0.9.3; all other findings unchanged.
+- The detector keeps the confirmation (n_above), the clear level, settling after a gap, M2 and the findings.
+  `Rate` keeps the alarm state; its mean / n read and write the shared model, so the state file, the `baseline`
+  field and `load_baseline` are unchanged (a 0.9.3 state loads as is).
+- Where: `SWITCH_AGENT_CORE`, `/etc/switch-agent-core` (installed core package), or the source tree
+  (`sw/afn/switch_insights/core`, for the unit tests). Not found or core older than 1.0.10: the built-in copy
+  `BuiltinEventRate` (same calls, the 0.9.3 rules) runs L3, so L3 never goes off. The core is built only for OS6575 /
+  OS6570 so far; svcCmm telemetry is also on OS6870, OS6860N, Yukon and Yukon+. The `STATUS event-rate model: ...`
+  line at start and `status()["event-rate"]` say which one runs.
+- Depends stays `aos-base` only. switch-agent-core goes into Depends (and the built-in copy goes) once the core is
+  in the image of every telemetry platform.
+- Tests: the core-only tests are skipped without the core; a test checks the built-in copy against the core sample
+  by sample (random counts, objects, expected counts, learn flags), one that L3 runs without the core. 96 tests,
+  with and without the core. All 20,176 findings on the 10 simulated customers are the same as 0.9.3 either way.
+- (Tung) S3: the learning day for `error-new` starts at the detector's first sample, not at the first svcCmm
+  error. Before, a switch that ran clean for days did not report its first error code (and any other code in the
+  next 24 h) as new.
+- (Vaibhav N, switch-agent core team) EventRate in the core and the L3 change.
 
 ## 0.9.3 (18 Dec 2026)
 Scale: object caps sized so the flash writes stay under 1 MB a day at any number of services (24k services tested).

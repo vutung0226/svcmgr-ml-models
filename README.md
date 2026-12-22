@@ -10,7 +10,7 @@ Python 3 standard library only.
 |---|---|---|
 | L1 rules | a record with a reason opens a fault (with the action), an up / cleared record closes it | svc_detector.py |
 | L2 flap score | per object: score decays with a half-life, +1 per change; raise >= 4, clear < 1 | svc_detector.py |
-| L3 event rate | EWMA baseline of 5 switch series; alert when x > mean + k*sqrt(mean) and x - mean >= max(min_excess, min_excess_frac * objects) | svc_detector.py |
+| L3 event rate | EWMA baseline of 5 switch series; alert when x > mean + k*sqrt(mean) and x - mean >= max(min_excess, min_excess_frac * objects) | svc_detector.py + the shared `EventRate` model (switch-agent-core >= 1.0.10; without it the built-in copy `BuiltinEventRate`) |
 | M1 profile | per object: is this fault normal for this object (durations, hour of week) -> abnormal / chronic | svc_models.Profiles |
 | M2 seasonal | expected count per hour of week; used by L3 (an expected count is not an alert); own alerts off by default | svc_models.Seasonal |
 | M4 rare pattern | rare / new mix of 6 switch counts (rare-template); 2 days learning, 10 of 15 samples rare | svc_models.RarePattern |

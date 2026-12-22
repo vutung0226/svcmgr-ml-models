@@ -11,6 +11,63 @@ import svc_models  # noqa: E402
 import tempfile  # noqa: E402
 from svc_detector import Detector, group_samples  # noqa: E402
 
+
+class SharedEventRate(unittest.TestCase):
+    """0.9.4: layer 3 runs on the shared EventRate model of switch-agent-core (>= 1.0.10), or on the built-in copy
+    when the core is not installed (it is not built for every telemetry platform yet)."""
+
+    @unittest.skipUnless(svc_detector.SharedEventRate, "switch-agent-core not found: " + svc_detector.SHARED_FROM)
+    def test_layer3_uses_the_shared_model(self):
+        self.assertIs(svc_detector.EventRate, svc_detector.SharedEventRate)
+        self.assertEqual(svc_detector.EventRate.__module__, "agent_core.ml_groups")
+        det = Detector()
+        r = det.rates["far-ends-down"]
+        self.assertIs(r.model, det.rate_model)
+        r.mean, r.n = 1.5, 7                       # load_baseline writes these: they land in the model
+        self.assertEqual((det.rate_model.mean[r.i], det.rate_model.count[r.i]), (1.5, 7))
+        self.assertTrue(det.status()["event-rate"].startswith("shared EventRate from "))
+
+    def outage(self):
+        det = Detector(warmup=5)
+        out = []
+        for i in range(8):
+            out += det.update(T0 + i * P, [], {"ts": T0 + i * P, "far-ends": [4, 0], "services": {"spb": [0, 0]}})
+        for i in range(8, 11):
+            out += det.update(T0 + i * P, [], {"ts": T0 + i * P, "far-ends": [4, 4], "services": {"spb": [0, 0]}})
+        return det, [f["finding"] for f in out]
+
+    def test_without_the_core_the_builtin_runs_layer3(self):
+        saved = svc_detector.EventRate
+        try:
+            svc_detector.EventRate = svc_detector.BuiltinEventRate
+            det, names = self.outage()
+            self.assertIsInstance(det.rate_model, svc_detector.BuiltinEventRate)
+            self.assertIn("rate-high", names, "layer 3 still runs without switch-agent-core")
+            r = det.rates["far-ends-down"]
+            r.mean, r.n = 2.0, 4                   # a saved baseline loads into the built-in model
+            self.assertEqual((det.rate_model.mean[r.i], det.rate_model.count[r.i]), (2.0, 4))
+        finally:
+            svc_detector.EventRate = saved
+
+    @unittest.skipUnless(svc_detector.SharedEventRate, "switch-agent-core not found: " + svc_detector.SHARED_FROM)
+    def test_builtin_same_as_shared(self):
+        """Random counts, objects, expected counts and learn flags: same hot / over / limits / means, sample by sample."""
+        import random
+        rnd = random.Random(7)
+        a = svc_detector.SharedEventRate(5, warm=20)
+        b = svc_detector.BuiltinEventRate(5, warm=20)
+        for t in range(3000):
+            x = [float(rnd.choice([0, 0, 0, 1, 2, 3, 5, 9, 20])) for _ in range(5)]
+            objs = [rnd.randint(0, 200) for _ in range(5)]
+            exp = [rnd.choice([None, None, 4.0, 30.0]) for _ in range(5)]
+            learn = None if t % 7 else [rnd.random() < 0.5 for _ in range(5)]
+            self.assertEqual(a.over(x, objs), b.over(x, objs))
+            self.assertEqual(a.hot(x, exp, objs), b.hot(x, exp, objs))
+            self.assertEqual([(a.limit(i), a.band(i)) for i in range(5)], [(b.limit(i), b.band(i)) for i in range(5)])
+            a.update(x, learn=learn, objects=objs)
+            b.update(x, learn=learn, objects=objs)
+            self.assertEqual((list(a.mean), list(a.count)), (list(b.mean), list(b.count)))
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 T0 = 1796700000
 P = 600

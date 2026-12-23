@@ -13,7 +13,9 @@ Python 3 standard library only.
 | L3 event rate | EWMA baseline of 5 switch series; alert when x > mean + k*sqrt(mean) and x - mean >= max(min_excess, min_excess_frac * objects) | svc_detector.py + the shared `EventRate` model (switch-agent-core >= 1.0.10; without it the built-in copy `BuiltinEventRate`) |
 | M1 profile | per object: is this fault normal for this object (durations, hour of week) -> abnormal / chronic | svc_models.Profiles |
 | M2 seasonal | expected count per hour of week; used by L3 (an expected count is not an alert); own alerts off by default | svc_models.Seasonal |
-| M4 rare pattern | rare / new mix of 6 switch counts (rare-template); 2 days learning, 10 of 15 samples rare | svc_models.RarePattern |
+| M4 rare pattern | rare / new mix of 6 switch counts (rare-template); 2 days learning, 20 of 30 samples rare | svc_models.RarePattern |
+| S3 svcCmm errors | per error code (`svc_ts_error`): error-new after the first day, error-burst over the hourly EWMA | svc_traffic.Errors |
+| S4 traffic | per service / far end (`svc_traffic`): silent, step, one-way, errors-high. Counters only on the BCM platforms (OS6860N, Yukon, Yukon+): svcNi has no service counters on Marvell (OS6870, OS6575, OS6570), where svcCmm writes no `svc_traffic` and S4 stays idle. errors-high needs `err-pkts`, which svcCmm does not write yet (no HW error counter per service): it never fires on AOS 8 today | svc_traffic.Traffic |
 | S1 (optional) | supervised trees trained off-box, loaded from a model file | svc_s1.py |
 
 ## Files

@@ -1021,7 +1021,8 @@ class V063Memory(unittest.TestCase):
         det.seasonal.learn(T0, "ports-down", 2)
         path = os.path.join(tempfile.mkdtemp(), "state.json")
         svc_detector.save_state(det, path)
-        raw = open(path, "rb").read()
+        with open(path, "rb") as fh:
+            raw = fh.read()
         self.assertEqual(raw[:1], b"x", "zlib stream")
         st = svc_detector.load_state(path)
         self.assertEqual(st["models"]["profiles"]["port 1/1/3"]["d"], [10])

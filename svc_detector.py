@@ -853,7 +853,8 @@ def load_config(path):
     """Return (kwargs for Detector, list of warnings)."""
     kw, warn = {}, []
     try:
-        lines = open(path).read().splitlines()
+        with open(path) as fh:
+            lines = fh.read().splitlines()
     except (IOError, OSError) as e:
         return kw, ["config %s not read: %s" % (path, e)]
     for i, line in enumerate(lines, 1):
@@ -1123,6 +1124,7 @@ def resp(args, host="127.0.0.1", port=6379, timeout=REDIS_TIMEOUT):
     """Minimal Redis client (RESP over TCP), for the AOS CLI context: the CLI runs in /vroot where redis-cli is
     missing. Returns str / int / None / list (nested lists for arrays)."""
     s = socket.create_connection((host, port), timeout)
+    f = None
     try:
         s.sendall(("*%d\r\n" % len(args) + "".join("$%d\r\n%s\r\n" % (len(a.encode()), a) for a in args)).encode())
         f = s.makefile("rb")
@@ -1150,6 +1152,8 @@ def resp(args, host="127.0.0.1", port=6379, timeout=REDIS_TIMEOUT):
             raise OSError("redis: bad reply %r" % line[:40])
         return read()
     finally:
+        if f is not None:
+            f.close()                           # the makefile holds a reference: close it too, or the socket stays open
         s.close()
 
 

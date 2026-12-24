@@ -1,21 +1,28 @@
-"""S3 / S4 models of svc-insights (0.8.0), stdlib only.
+"""S3 / S4 models of svc-insights (0.8.0; standard models of svc_ml.py since 0.10.0), stdlib only.
 
-S4 traffic trend per service / far end (records of svc_traffic, one per object every 300 s):
-  silent service   no packets while this hour usually carries traffic (flatline + baseline), object not down
-  traffic step     total packets/s far above / below this hour's baseline (weekday / weekend x hour of day)
-  one-way traffic  rx stopped while tx goes on (or the reverse); the object normally receives / sends
-  errors high      CUSUM on the error ratio (error packets / packets) over its learned normal
+S4 traffic trend per service / far end (records of svc_traffic, one per object every 300 s). Baseline = EWMA of the
+total packets/s per slot (weekday / weekend x hour of day).
+  silent service   Flatline: no packets for silent_n samples while this hour usually carries traffic, object not down
+  traffic step     Page-Hinkley (two-sided) on r = log(packets/s / baseline): tolerated change
+                   delta = 0.75 log(step_x), alarm at lambda = log(step_x); step_x 4: x10 found in 2 samples, x4 in 4,
+                   x3 in ~24 (2 h) (0.10.0, was a fixed ratio step_x for 2 samples; simulated 300 services, held-out seed:
+                   steps found 86/267 vs 76/267, false 15.0 vs 17.3 a day)
+  one-way traffic  rx stopped while tx goes on (or the reverse); the object normally receives / sends (EWMA of the
+                   rx share)
+  errors high      CUSUM on the error ratio (error packets / packets) over its learned normal (EWMA)
   Per object: 48 slots x (float32 mean + uint16 count) + a few floats, ~0.5 KB in Python. An anomalous sample
   is not learned. Objects not seen for 7 days are dropped.
 
 S3 svcCmm errors (records of svc_ts_error: ts, code, count, detail, object):
-  new error        a code never seen on this switch after the first day
-  error burst      count in the current hour above the hourly EWMA + k * sqrt(mean) (and >= err_min)
+  new error        rare-state: a code never seen on this switch after the first day
+  error burst      EWMA: count in the current hour above the hourly EWMA + k * sqrt(mean) (and >= err_min)
   Per code ~0.1 KB, at most MAX_CODES codes.
 """
 import math
 import time
 from array import array
+
+from svc_ml import cusum, ewma, flatline, page_hinkley
 
 SLOTS = 48                 # weekday / weekend x 24 hours (UTC)
 EVID = 9                   # last samples kept for the Evidence line
@@ -61,7 +68,7 @@ def sig3(v):
 
 
 class TObj(object):
-    __slots__ = ("mean", "n", "rxs", "emu", "cus", "cnt", "alert", "last", "first", "ev")
+    __slots__ = ("mean", "n", "rxs", "emu", "cus", "phu", "phd", "cnt", "alert", "last", "first", "ev")
 
     def __init__(self, ts):
         self.mean = array("f", bytes(4 * SLOTS))
@@ -69,15 +76,19 @@ class TObj(object):
         self.rxs = -1.0            # EWMA of the rx share of packets (-1 = not learned yet)
         self.emu = -1.0            # EWMA of the error ratio
         self.cus = 0.0             # CUSUM of the error ratio
+        self.phu = self.phd = 0.0  # Page-Hinkley sums (up / down) of the log ratio to the baseline
         self.cnt = array("B", bytes(5))   # persistence: silent, step, one-way, errors-clear, step-clear
         self.alert = {}            # insight -> {"since", ...}
         self.last = self.first = int(ts)
         self.ev = array("f")       # last EVID total packets/s
 
     def dump(self):
-        return {"m": [sig3(v) for v in self.mean], "n": self.n.tolist(), "r": round(self.rxs, 4),
-                "e": round(self.emu, 6), "c": round(self.cus, 6), "a": self.alert, "l": self.last, "f": self.first,
-                "v": [sig3(v) for v in self.ev]}
+        d = {"m": [sig3(v) for v in self.mean], "n": self.n.tolist(), "r": round(self.rxs, 4),
+             "e": round(self.emu, 6), "c": round(self.cus, 6), "a": self.alert, "l": self.last, "f": self.first,
+             "v": [sig3(v) for v in self.ev]}
+        if self.phu or self.phd:            # 0.10.0: only while a shift is being summed
+            d["u"], d["d"] = round(self.phu, 3), round(self.phd, 3)
+        return d
 
     @classmethod
     def load(cls, d):
@@ -85,6 +96,7 @@ class TObj(object):
         if len(d.get("m", [])) == SLOTS and len(d.get("n", [])) == SLOTS:
             o.mean, o.n = array("f", d["m"]), array("H", [min(65535, max(0, int(x))) for x in d["n"]])
         o.rxs, o.emu, o.cus = float(d.get("r", -1)), float(d.get("e", -1)), float(d.get("c", 0))
+        o.phu, o.phd = float(d.get("u", 0)), float(d.get("d", 0))
         o.alert = d.get("a") or {}
         o.last = int(d.get("l", o.first))
         o.ev = array("f", d.get("v", [])[-EVID:])
@@ -101,9 +113,10 @@ class Traffic(object):
     """S4. step(ts, rec, down) -> [(insight, opened: bool, info dict)]"""
 
     def __init__(self, silent_min=10.0, silent_n=3, step_x=4.0, step_min=50.0, step_n=2, oneway_min=10.0,
-                 oneway_n=3, err_min_ratio=0.005, err_h=0.02, min_days=2.0):
+                 oneway_n=3, err_min_ratio=0.005, err_h=0.02, min_days=2.0, ph_d=0.75, ph_l=1.0):
         self.silent_min, self.silent_n = silent_min, silent_n
-        self.step_x, self.step_min, self.step_n = step_x, step_min, step_n
+        self.step_x, self.step_min, self.step_n = step_x, step_min, step_n   # step_n: unused since 0.10.0
+        self.ph_delta, self.ph_lambda = ph_d * math.log(step_x), ph_l * math.log(step_x)
         self.oneway_min, self.oneway_n = oneway_min, oneway_n
         self.err_min_ratio, self.err_h = err_min_ratio, err_h
         self.min_days = min_days
@@ -167,31 +180,33 @@ class Traffic(object):
             info.update(normal=round(exp[0], 1), baseline=exp[1])
         anomalous = False
         # silent service: nothing at all while this hour normally carries traffic, and the object is not down
-        if pk == 0 and exp and exp[0] >= self.silent_min and not down:
+        flat = pk == 0 and bool(exp) and exp[0] >= self.silent_min and not down
+        o.cnt[0] = flatline(o.cnt[0], flat)                                     # Flatline
+        if flat:
             anomalous = True
-            o.cnt[0] = min(255, o.cnt[0] + 1)
             if o.cnt[0] >= self.silent_n:
                 self._open(o, "silent", ts, out, info)
         else:
-            o.cnt[0] = 0
             if pk > 0 or down:
                 self._close(o, "silent", ts, out, info)
-        # traffic step (up / down) against this hour's baseline
+        # traffic step (up / down): Page-Hinkley on the log ratio to this hour's baseline (0.10.0)
         if exp and pk > 0:
             ratio = (tot + 1.0) / (exp[0] + 1.0)
-            far = (ratio >= self.step_x or ratio <= 1.0 / self.step_x) and abs(tot - exp[0]) >= self.step_min
-            if far:
-                anomalous = True
+            r = math.log(ratio) if abs(tot - exp[0]) >= self.step_min else 0.0     # tiny services: no step
+            o.phu, o.phd = page_hinkley(o.phu, o.phd, r, self.ph_delta)
+            if abs(r) > self.ph_delta:
+                anomalous = True                     # beyond the tolerated change: not learned
+            if o.phu >= self.ph_lambda or o.phd >= self.ph_lambda:
                 o.cnt[4] = 0
-                o.cnt[1] = min(255, o.cnt[1] + 1)
-                name = "step-up" if ratio > 1 else "step-down"
-                if o.cnt[1] >= self.step_n and "step-up" not in o.alert and "step-down" not in o.alert:
+                name = "step-up" if o.phu >= o.phd else "step-down"
+                o.phu, o.phd = min(o.phu, self.ph_lambda), min(o.phd, self.ph_lambda)   # a long step: quick clear
+                if "step-up" not in o.alert and "step-down" not in o.alert:
                     self._open(o, name, ts, out, dict(info, factor=round(ratio, 1)))
             else:
-                o.cnt[1] = 0
                 near = 0.5 <= ratio <= 2.0
                 o.cnt[4] = min(255, o.cnt[4] + 1) if near else 0
-                if o.cnt[4] >= 2:
+                if o.cnt[4] >= 2 and ("step-up" in o.alert or "step-down" in o.alert):
+                    o.phu = o.phd = 0.0
                     for name in ("step-up", "step-down"):
                         self._close(o, name, ts, out, info)
         # one-way traffic: one direction stopped while the other goes on
@@ -212,13 +227,13 @@ class Traffic(object):
                     self._close(o, name, ts, out, info)
         if pk > 0 and not oneway:
             share = rx / float(pk)
-            o.rxs = share if o.rxs < 0 else o.rxs + 0.05 * (share - o.rxs)
+            o.rxs = ewma(o.rxs, share, 0.05)
         # errors: CUSUM of the error ratio over its learned normal
         if pk + err >= 100:
             e = err / float(pk + err)
             mu = 0.0 if o.emu < 0 else o.emu
             kk = max(mu, 0.001)
-            o.cus = max(0.0, o.cus + e - mu - kk)
+            o.cus = cusum(o.cus, e, mu, kk)
             if o.cus >= self.err_h and e >= self.err_min_ratio:
                 o.cnt[3] = 0
                 self._open(o, "errors-high", ts, out, dict(info, error_ratio=round(e, 4), normal_ratio=round(mu, 4)))
@@ -228,12 +243,12 @@ class Traffic(object):
                     o.cus = 0.0
                     self._close(o, "errors-high", ts, out, dict(info, error_ratio=round(e, 4)))
             if "errors-high" not in o.alert and o.cus < self.err_h / 2:
-                o.emu = e if o.emu < 0 else o.emu + 0.05 * (e - o.emu)
+                o.emu = ewma(o.emu, e, 0.05)
         # learn this hour's baseline only from a normal sample
         if not anomalous and not down and not any(k in o.alert for k in ("silent", "step-up", "step-down")):
             s = slot_of(ts)
             o.n[s] = min(65535, o.n[s] + 1)
-            o.mean[s] += (tot - o.mean[s]) / min(o.n[s], max(3, int(3 * 3600 / self.period)))   # ~3 days of samples
+            o.mean[s] = ewma(o.mean[s], tot, 1.0 / min(o.n[s], max(3, int(3 * 3600 / self.period))))   # EWMA ~3 days
         return out
 
     def gone(self, ts):
@@ -296,7 +311,7 @@ class Errors(object):
 
     def _roll(self, c, hour, out, code):
         while c.hour < hour:
-            c.mean = c.cur if c.hours == 0 else c.mean + (1.0 / min(c.hours + 1, 24)) * (c.cur - c.mean)
+            c.mean = ewma(None if c.hours == 0 else c.mean, c.cur, 1.0 / min(c.hours + 1, 24))
             c.hours += 1
             c.cur = 0
             c.hour += 1

@@ -3,12 +3,17 @@
 
 Reads the svcCmm records in Redis (svc_ts_far_end / service / port / global / summary) and produces findings:
   layer 1  rules        a record with a reason opens a fault finding, an up or cleared record closes it
-  layer 2  flap score   per root-cause object: score = score * 2^(-dt/H) + changes, raise >= RAISE, clear < CLEAR
+  layer 2  flap score   EWMA (time-decay form) of the state changes per root-cause object:
+                        score = score * 2^(-dt/H) + changes, raise >= RAISE, clear < CLEAR
   layer 3  event rate   EWMA baseline of 5 per-switch series from the summary (0.9.4: the shared EventRate model of
                         switch-agent-core >= 1.0.10, agent_core.ml_groups; without it a built-in copy)
-  models   M1 per-object profile, M2 seasonal count baseline, M4 rare switch pattern (0.6.5, svc_models)
+  models   M1 per-object profile (Robust-Z + rare-state), M2 seasonal count baseline (EWMA per hour-of-week slot),
+           M4 rare switch pattern (rare-state) (svc_models)
   0.8.0    S4 traffic per service / far end (HASH svc_traffic, every 300 s) and S3 svcCmm errors (ZSET svc_ts_error),
-           svc_traffic.py: silent service, traffic step, one-way traffic, errors high; new error, error burst
+           svc_traffic.py: silent service (Flatline), traffic step (Page-Hinkley, 0.10.0), one-way traffic (EWMA of
+           the rx share), errors high (CUSUM); new error (rare-state), error burst (EWMA)
+  0.10.0   every learned layer is a standard model of the review list: svc_ml.py (EWMA, Robust-Z, rare-state,
+           Flatline, Page-Hinkley, CUSUM)
 
 Design: docs/svc_telemetry_ml_model.md. Stdlib only, Python 3.5+. The core (Detector.update) takes one
 sample's records and returns findings, so it can be plugged into a shared Insights engine later.
@@ -41,6 +46,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import svc_models  # noqa: E402
 import svc_traffic  # noqa: E402
+from svc_ml import ewma, ewma_decay  # noqa: E402
 
 # 0.9.4: the event-rate model (layer 3) is the shared one in switch-agent-core (agent_core.ml_groups.EventRate,
 # core >= 1.0.10; same rules and numbers as this detector's own Rate up to 0.9.3, checked finding for finding on the
@@ -119,7 +125,7 @@ class BuiltinEventRate(object):
             elif not self._at(learn, i):
                 continue
             a = self.alpha if (self.count[i] < self.warm or x[i] <= self.band(i)) else self.alpha / self.slow
-            self.mean[i] = x[i] if self.count[i] == 0 else self.mean[i] + a * (x[i] - self.mean[i])
+            self.mean[i] = ewma(None if self.count[i] == 0 else self.mean[i], x[i], a)
             self.count[i] += 1
 
 
@@ -159,7 +165,7 @@ ADVICE = {
 GLOBAL_FLAGS = ("vxlan-source-ip-missing", "l2gre-source-ip-missing", "vxlan-vrf-not-ready", "l2gre-vrf-not-ready",
                 "spb-admin-down")
 SERIES = ("far-ends-down", "saps-down", "ports-down", "services-down", "flap-events")
-VERSION = "0.9.4"
+VERSION = "0.10.0"
 BULK_MIN = 5              # recent: 5+ findings of the same kind in one sample -> one grouped entry
 INSIGHTS_KEY = "svc_insights"
 MAX_FAULTS = 30           # Redis budget 1 MB with svcCmm (0.9.0): svc_insights hash about 30 KB at most
@@ -183,7 +189,7 @@ def obj_id(kind, r):
 
 
 class Flap(object):
-    """Flap score with exponential time decay and hysteresis (fixed method, not learned)."""
+    """L2 flap score: EWMA in time-decay form of the state changes, with hysteresis (fixed method, not learned)."""
     __slots__ = ("score", "ts", "alert")
 
     def __init__(self):
@@ -191,7 +197,7 @@ class Flap(object):
 
     def decay(self, ts, half_life):
         if self.ts:
-            self.score *= math.pow(2.0, -float(ts - self.ts) / half_life)
+            self.score = ewma_decay(self.score, ts - self.ts, half_life)
         self.ts = ts
 
 
@@ -274,7 +280,7 @@ class Detector(object):
         # M4 (0.6.5): rare switch pattern, the M1 partner of the held-out pair test (M1 + rare-template: 65/72 cases
         # at 0.55 false alarms a day; M1 + M2: 64/72 at 2.84)
         self.m4_on, self.m4_k, self.m4_n, self.m4_q = m4, m4_k, m4_n, m4_q
-        self.rare = svc_models.RarePattern(k=m4_k, n=m4_n, q=m4_q)
+        self.rare = svc_models.RareState(k=m4_k, n=m4_n, q=m4_q)
         self.changes10 = []       # (far-end changes, port / service changes) of the last 10 samples
         # 0.8.0: S4 traffic trend per service / far end, S3 svcCmm errors (svc_traffic.py)
         self.s3, self.s4 = s3, s4

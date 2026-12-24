@@ -1,9 +1,12 @@
 """Model v2 for the service detector: learn what is normal for each customer network (stdlib only, online).
 
-M1  Profile   per-object behaviour profile (Bayesian-style): is THIS down normal for THIS object?
-              learns, per object that ever had a fault: down-episode durations, hour of day of the onset.
-M2  Seasonal  event-count baseline per hour-of-week (168 slots) with an hour-of-day fallback:
+M1  Profile   per-object behaviour profile: is THIS down normal for THIS object?
+              Robust-Z of the down duration against the object's own past downs (median / MAD of the log
+              duration, 0.10.0) + rare-state of the hour of day / hour of week of the down.
+M2  Seasonal  EWMA of the event count per hour-of-week slot (168 slots) with an hour-of-day fallback:
               is THIS many objects down normal at THIS time?
+M4  RareState rare-state of the switch-level count template.
+Model functions: svc_ml.py.
 
 Design: docs/svc_telemetry_ml_model.md, section "Model v2 proposal". Time slots use UTC (ts // 3600), the
 weekday label does not matter, only that the same slot repeats every 168 h.
@@ -15,6 +18,8 @@ hour-of-week occupancy uint8 (bytearray), seasonal means float32, counters int16
 """
 import math
 from array import array
+
+from svc_ml import ewma, ewma_alpha, norm_cdf, rare_state, robust_z
 
 I16 = 32767
 
@@ -37,6 +42,8 @@ OCC_RARE = 0.25             # down in fewer than this share of the past weeks at
 OCC_USUAL = 0.75            # down in at least this share of the past weeks at this hour = usual (duration ignored)
 OCC_MIN_AGE = 600           # ... once the fault is 10 min old (short blips are judged by duration only)
 MAX_EPISODES = 20           # durations kept per object
+RZ_MIN_SCALE = 1.25         # Robust-Z: smallest scale of the log duration (x3.5): objects whose downs all last alike
+RZ_SHRINK = 6.0             # Robust-Z: pseudo-downs at 0.5 while the object has few downs (0.10.0 pair test, tuned on 1-5)
 MAX_PROFILES = 5000          # flash: full worst-case state (20 episodes each + 5000 traffic objects) 862 KB + faults 128 KB < 1 MB a day
 
 ABNORMAL_AT = 0.8           # score to raise "abnormal"
@@ -95,9 +102,13 @@ class Profile(object):
         if not self.n:
             return round(base, 2), "no history for this object yet (%s reason)" % (
                 "operational" if reason in OPERATIONAL or kind == "global" else "configuration")
-        age_m = age / 60.0
-        ge = sum(1 for d in self.durs if d >= age_m)
-        sd = 1.0 - (ge + 1.0) / (len(self.durs) + 2.0)                       # share of past episodes shorter than now
+        # Robust-Z (0.10.0): log duration of this down against the median / MAD of the object's past downs;
+        # Phi(z) is shrunk toward 0.5 while the object has few downs (k / (k + RZ_SHRINK), k = stored downs)
+        age_m = max(age / 60.0, 0.5)
+        z, _m, _sc = robust_z(math.log(age_m), [math.log(d) for d in self.durs], RZ_MIN_SCALE)
+        k = len(self.durs)
+        sd = (norm_cdf(z) * k + 0.5 * RZ_SHRINK) / (k + RZ_SHRINK)
+        # rare-state: hour of day of the onset never seen (with its neighbours) after 3 downs
         h = (int(start_ts) // 3600) % 24
         unseen_hour = self.n >= 3 and not (self.hours[h] or self.hours[(h - 1) % 24] or self.hours[(h + 1) % 24])
         hist = min(1.0, sd + (0.3 if unseen_hour else 0.0))
@@ -105,7 +116,7 @@ class Profile(object):
         if weeks >= OCC_USUAL_WEEKS and age >= OCC_MIN_AGE:
             now_h = int(start_ts + age) // 3600
             frac = min(1.0, self.occ[now_h % 168] / float(weeks))
-            if frac < OCC_RARE and weeks >= OCC_MIN_WEEKS:
+            if weeks >= OCC_MIN_WEEKS and rare_state(self.occ[now_h % 168], weeks, OCC_RARE):   # rare-state
                 rare = frac
                 hist = max(hist, 1.0 - frac)
             elif frac >= OCC_USUAL:             # e.g. a user port that is down every weekend
@@ -186,7 +197,7 @@ class Table(object):
             self.last[i] = p
             self.seen[i] = min(I16, self.seen[i] + 1)
         self.n[i] = min(I16, self.n[i] + 1)
-        self.mean[i] += (x - self.mean[i]) / min(self.n[i], 600)     # about 10 h of 1-min samples, then slowly
+        self.mean[i] = ewma(self.mean[i], x, ewma_alpha(self.n[i], 600))   # EWMA, alpha 1/600 after ~10 h
 
     def dump(self):
         return {"m": [round(v, 4) for v in self.mean], "n": self.n.tolist(), "s": self.seen.tolist(),
@@ -268,8 +279,8 @@ def _hkey(v):
     return int(round(v, -d))
 
 
-class RarePattern(object):
-    """M4 (0.6.5): rare / new switch pattern (the agent team's rare-template model, the best M1 partner in the
+class RareState(object):
+    """M4 (0.6.5; rare-state model, 0.10.0 name): rare / new switch pattern (the agent team's rare-template model, the best M1 partner in the
     held-out pair test). Each sample becomes a template = the level (0..4) of 6 switch-level counts; the model counts
     how often each template was seen (at most `cap`, least used dropped). Score = -log(frequency): a combination of
     counts never seen on this switch scores highest. Alarm: `k` of the last `n` samples above the threshold
@@ -406,3 +417,6 @@ class RarePattern(object):
             self.scores = array("f", d.get("scores", []))
         except (KeyError, ValueError, TypeError):
             self.__init__(self.k, self.n, self.q, self.cap, self.norm_days, self.learn_days)
+
+
+RarePattern = RareState     # name before 0.10.0

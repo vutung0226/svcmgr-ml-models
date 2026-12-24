@@ -93,6 +93,63 @@ def kinds(fs, kind):
     return [f for f in fs if f["finding"] == kind]
 
 
+class StandardModels(unittest.TestCase):
+    """0.10.0: svc_ml.py, the standard models every learned layer is built on."""
+
+    def test_ewma(self):
+        import svc_ml
+        self.assertEqual(svc_ml.ewma(-1.0, 7, 0.1), 7.0)
+        self.assertAlmostEqual(svc_ml.ewma(10.0, 20, 0.1), 11.0)
+        self.assertAlmostEqual(svc_ml.ewma_decay(8.0, 60, 60), 4.0)
+        self.assertEqual(svc_ml.ewma_decay(8.0, 0, 60), 8.0)
+
+    def test_robust_z_ignores_one_outlier(self):
+        import svc_ml
+        z, m, sc = svc_ml.robust_z(10.0, [1, 2, 3, 2, 1000], 0.1)
+        self.assertEqual(m, 2.0)
+        self.assertAlmostEqual(sc, 1.4826)
+        self.assertAlmostEqual(z, 8.0 / 1.4826)
+        self.assertEqual(svc_ml.robust_z(5.0, [5, 5, 5], 0.5)[2], 0.5)       # MAD 0: the minimum scale
+
+    def test_page_hinkley_and_cusum(self):
+        import svc_ml
+        up = dn = 0.0
+        for r in (1.0, 1.0, 1.0):
+            up, dn = svc_ml.page_hinkley(up, dn, r, 0.5)
+        self.assertAlmostEqual(up, 1.5)
+        self.assertEqual(dn, 0.0)
+        self.assertEqual(svc_ml.cusum(0.0, 0.01, 0.02, 0.001), 0.0)
+        self.assertAlmostEqual(svc_ml.cusum(0.0, 0.05, 0.02, 0.001), 0.029)
+        self.assertEqual(svc_ml.flatline(2, True), 3)
+        self.assertEqual(svc_ml.flatline(2, False), 0)
+        self.assertTrue(svc_ml.rare_state(1, 10, 0.25))
+        self.assertFalse(svc_ml.rare_state(5, 10, 0.25))
+
+    def test_m1_robust_z(self):
+        """M1: a down as long as the object's usual ones is normal, one 20x longer is abnormal."""
+        p = svc_models.Profile()
+        for i in range(10):
+            p.add_episode(1797400000 + 86400 * i, 300 + 30 * (i % 3), 1797400000 + 86400 * i + 400)
+        usual, _ = p.score(300, 1797400000 + 86400 * 11, "far-end-unreachable", "far_end")
+        long_, why = p.score(6000, 1797400000 + 86400 * 11, "far-end-unreachable", "far_end")
+        self.assertLess(usual, svc_models.NORMAL_AT)
+        self.assertGreaterEqual(long_, svc_models.ABNORMAL_AT, why)
+
+    def test_s4_page_hinkley_finds_lasting_x3(self):
+        """S4: a x3 step that lasts is found by Page-Hinkley (the 0.9.4 x4 rule never found it); a single x3
+        burst is not."""
+        import svc_traffic
+        t = svc_traffic.Traffic(min_days=0)
+        ts = 1797400000 - 1797400000 % 3600
+        rec = lambda n: {"service-id": 1, "rx-pkts": n, "tx-pkts": n, "period": 60}     # one hour slot
+        for i in range(10):
+            t.step(ts + 60 * i, rec(30000))
+        burst = t.step(ts + 60 * 10, rec(90000)) + t.step(ts + 60 * 11, rec(30000))
+        self.assertEqual(burst, [])
+        got = [x[:2] for i in range(12, 50) for x in t.step(ts + 60 * i, rec(90000))]
+        self.assertEqual(got, [("step-up", True)])
+
+
 class Layer1Rules(unittest.TestCase):
     def test_fault_open_hourly_repeat_close(self):
         det = Detector(warmup=1000)

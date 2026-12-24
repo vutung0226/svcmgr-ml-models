@@ -1,6 +1,31 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 (24 Dec 2026)
+Every learned layer is now a standard model of the review list (EWMA, Robust-Z, rare-state, Flatline, Page-Hinkley,
+CUSUM), in the new module `svc_ml.py`. No layer uses a formula of its own any more.
+
+| layer | model | change |
+|---|---|---|
+| L2 flap score | EWMA (time-decay form) | same formula, named; findings identical |
+| L3 event rate | EWMA | unchanged (shared EventRate / built-in copy); findings identical |
+| M1 profile | Robust-Z + rare-state | down duration: Robust-Z of the log duration (median / MAD of the object's own downs, scale >= 1.25, Phi(z) shrunk to 0.5 with 6 pseudo-downs) in place of the rank among past downs; hour of day / hour of week = rare-state |
+| M2 seasonal | EWMA | same formula (running mean -> EWMA alpha 1/600), named |
+| M4 rare pattern | rare-state | class `RareState` (`RarePattern` kept as alias); findings identical |
+| S3 | rare-state (new), EWMA (burst) | same formula, named |
+| S4 silent / one-way / errors-high | Flatline / EWMA / CUSUM | same formula, named |
+| S4 step | Page-Hinkley | two-sided Page-Hinkley on log(pps / hourly baseline), delta = 0.75 log(step_x), lambda = log(step_x), in place of "ratio >= step_x for 2 samples" |
+
+Checks (`ml_eval/zoo/pair/replace_check.py`, `s4_check.py`, `s4_grid.py`; tuned on customers 1-5 / seed 1 only):
+- Pair test, simnet2 held-out customers 6-10 (72 faults): M1 + M4 61/72 at 0.25 false a day (0.9.4: 60/72 at
+  0.27); M1 + M4 + L3 64/72 at 0.48 (0.9.4: 63/72 at 0.43). L2 / L3 / M4 finding counts identical to 0.9.4.
+- S4 step, 300 simulated services x 21 days, held-out seed: steps found 86/267 vs 76/267, false 15.0 vs 17.3 a day
+  (the simulation is noisier than real traffic; compare, do not read as absolute). x10 found in 2 samples as
+  before, x4 in 4 samples (was 2), a lasting x2.5-x3 step now found (in ~0.5-2 h). lambda 2 log(step_x): false 2.6 a
+  day, 73/267 found.
+- State: a 0.9.4 state loads as is (two new Page-Hinkley sums per traffic object, on flash only while non-zero).
+- `svc_ml.py` added to the package (build_deb.sh, prerm / postrm).
+
+## Unreleased (before 0.10.0)
 - README: S3 and S4 rows; S4 has counters only on the BCM platforms (svcNi has no service counters on Marvell
   OS6870 / OS6575 / OS6570, where svcCmm now writes no `svc_traffic`); errors-high never fires on AOS 8 today
   (no `err-pkts`). M4 row: 20 of 30 samples (the default since 0.9.2).
